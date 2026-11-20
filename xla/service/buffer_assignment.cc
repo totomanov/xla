@@ -1291,7 +1291,9 @@ absl::Status BufferAssignment::AddAssignment(BufferAllocation* allocation,
 // Combines allocations of temporary buffers of the same color into one big
 // BufferAllocation.
 absl::Status BufferAssignment::CombineTempAllocations(
-    std::optional<BufferValue::Color> temp_buffer_color) {
+    std::optional<BufferValue::Color> temp_buffer_color,
+    std::optional<int64_t> temp_tuple_alignment) {
+  TF_RET_CHECK(!temp_tuple_alignment.has_value() || *temp_tuple_alignment > 0);
   VLOG(1) << "CombineTempAllocations()";
   DCHECK_EQ(allocations_.size(), allocation_values_.size());
   // All temp allocations, including the ones combined by an earlier call, are
@@ -1347,17 +1349,29 @@ absl::Status BufferAssignment::CombineTempAllocations(
     }
     combined_allocations.push_back(std::move(alloc));
   };
+  // With `temp_tuple_alignment`, non-empty tuple allocations go last so they
+  // are adjacent and only the first one pays for any preceding alignment.
+  auto uses_tuple_alignment = [&](const BufferAllocation& allocation) {
+    return temp_tuple_alignment.has_value() && allocation.is_tuple() &&
+           allocation.size() > 0;
+  };
   const bool has_zero_fixed_offset = std::any_of(
       first_temp_it, allocations_.end(), [&](const BufferAllocation& alloc) {
         return values(alloc).has_zero_fixed_offset_buffer;
       });
-  if (has_zero_fixed_offset || page_size_bytes > 0) {
+  if (has_zero_fixed_offset || page_size_bytes > 0 ||
+      temp_tuple_alignment.has_value()) {
     std::stable_sort(first_temp_it, allocations_.end(),
                      [&](const BufferAllocation& a, const BufferAllocation& b) {
                        bool a_zero = values(a).has_zero_fixed_offset_buffer;
                        bool b_zero = values(b).has_zero_fixed_offset_buffer;
                        if (a_zero != b_zero) {
                          return a_zero > b_zero;
+                       }
+                       bool a_tuple = uses_tuple_alignment(a);
+                       bool b_tuple = uses_tuple_alignment(b);
+                       if (a_tuple != b_tuple) {
+                         return b_tuple;
                        }
                        if (page_size_bytes > 0) {
                          // Process larger allocations such as multi page heap
@@ -1408,6 +1422,9 @@ absl::Status BufferAssignment::CombineTempAllocations(
       continue;
     }
     int64_t alignment = color_alignment_(color);
+    if (uses_tuple_alignment(temp_allocation)) {
+      alignment = std::min(alignment, *temp_tuple_alignment);
+    }
     int64_t base = RoundUpTo(combined_it->second->size(), alignment);
     auto fits_in_page = [&](int64_t aligned_base) {
       return aligned_base < page_size_bytes &&
@@ -4420,8 +4437,8 @@ absl::Status BufferAssigner::RunAssignBuffers(
   // performed after all buffers have been assigned, and after maybe_live_out
   // is marked, since it is used to determine whether an allocation contains
   // temporary buffers or not.
-  ABSL_RETURN_IF_ERROR(
-      assignment->CombineTempAllocations(opts_.temp_buffer_color));
+  ABSL_RETURN_IF_ERROR(assignment->CombineTempAllocations(
+      opts_.temp_buffer_color, opts_.temp_tuple_alignment));
   return absl::OkStatus();
 }
 
