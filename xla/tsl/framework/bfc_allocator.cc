@@ -275,7 +275,10 @@ bool BFCAllocator::Extend(size_t alignment, size_t rounded_bytes,
       std::min(std::max(rounded_bytes, min_bytes), available_bytes);
   bool increased_allocation = false;
   while (growth_target > curr_region_allocation_bytes_) {
-    curr_region_allocation_bytes_ *= 2;
+    curr_region_allocation_bytes_ =
+        curr_region_allocation_bytes_ <= memory_limit_ / 2
+            ? curr_region_allocation_bytes_ * 2
+            : memory_limit_;
     increased_allocation = true;
   }
 
@@ -342,9 +345,16 @@ bool BFCAllocator::Extend(size_t alignment, size_t rounded_bytes,
     // After preallocation, use BFC's normal growth sizing (starting at 2 MiB).
     curr_region_allocation_bytes_ =
         RoundedBytes(std::min(memory_limit_, size_t{2 << 20}));
-  } else if (!increased_allocation) {
-    // Increase the region size of the next required allocation.
-    curr_region_allocation_bytes_ *= 2;
+  } else if (!increased_allocation &&
+             bytes_received >= curr_region_allocation_bytes_) {
+    // Only double the next region target when the full target was obtained
+    // (not clamped by `available_bytes`, backpedaled, or capped by the
+    // suballocator), saturating at `memory_limit_` to prevent `size_t`
+    // overflow.
+    curr_region_allocation_bytes_ =
+        curr_region_allocation_bytes_ <= memory_limit_ / 2
+            ? curr_region_allocation_bytes_ * 2
+            : memory_limit_;
   }
 
   CHECK_EQ(absl::bit_cast<uintptr_t>(mem_addr) & (kMinAllocationSize - 1), 0)
