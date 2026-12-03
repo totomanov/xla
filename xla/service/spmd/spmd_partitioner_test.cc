@@ -17810,7 +17810,7 @@ add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, 
           {"s8_int_min_2dev", R"hlo(HloModule sorted_scatter_s8_int_min_2dev
 add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, %b) }  ENTRY e { %op = f32[8,4] parameter(0), sharding={devices=[2,1]<=[2]}  %idx = s8[4,1] constant({{-128}, {0}, {4}, {6}}), sharding={replicated}  %upd = f32[4,4] parameter(1), sharding={replicated}  ROOT %r = f32[8,4] scatter(%op, %idx, %upd), update_window_dims={1}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=1, indices_are_sorted=true, to_apply=add, sharding={devices=[2,1]<=[2]} })hlo",
            2},
-      };
+  };
   const auto make_lit = [](const Shape& s, int64_t bias) {
     Literal f = Literal::CreateFromShape(ShapeUtil::ChangeElementType(s, F32));
     for (int64_t i = 0; i < f.element_count(); ++i) {
@@ -20270,7 +20270,7 @@ add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, 
           {"u8_widened_s64", R"hlo(HloModule sorted_scatter_u8_widened_s64
 add { %a = f32[] parameter(0)  %b = f32[] parameter(1)  ROOT %s = f32[] add(%a, %b) }  ENTRY e { %op = f32[300,2] parameter(0), sharding={replicated}  %idx = u8[2,3,1] parameter(1), sharding={devices=[1,2,1]<=[2]}  %upd = f32[2,3,2] parameter(2), sharding={devices=[1,2,1]<=[2]}  ROOT %r = f32[300,2] scatter(%op, %idx, %upd), update_window_dims={2}, inserted_window_dims={0}, scatter_dims_to_operand_dims={0}, index_vector_dim=2, indices_are_sorted=true, to_apply=add, sharding={replicated} })hlo",
            true, S64},
-      };
+  };
   for (const auto& [name, hlo, expected_sorted, expected_type] : kCases) {
     for (bool resolve_conflicts : {false, true}) {
       SCOPED_TRACE(absl::StrCat(name, "_", resolve_conflicts));
