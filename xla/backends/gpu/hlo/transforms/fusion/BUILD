@@ -313,6 +313,7 @@ cc_library(
     hdrs = ["gemm_fusion.h"],
     deps = [
         "//xla:literal",
+        "//xla:permutation_util",
         "//xla:shape_util",
         "//xla:util",
         "//xla:xla_data_proto_cc",

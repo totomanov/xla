@@ -3029,6 +3029,11 @@ xla_test(
 xla_test(
     name = "local_client_execute_test",
     srcs = ["local_client_execute_test.cc"],
+    # HeapLeakChecker spinlock contention makes GPU tests much slower.
+    backend_args = if_google(
+        {gpu: ["--heap_check="] for gpu in GPU_DEFAULT_BACKENDS},
+        {},
+    ),
     backends = [
         "cpu",
         "interpreter",
@@ -3202,6 +3207,7 @@ xla_test(
         "//xla/service:shaped_buffer",
         "//xla/service:stream_pool",
         "//xla/stream_executor:device_address_allocator",
+        "//xla/stream_executor:device_description",
         "//xla/tests:xla_test_backend_predicates",
         "//xla/tsl/platform:statusor",
         "//xla/tsl/platform:test_benchmark",

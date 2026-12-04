@@ -62,8 +62,11 @@ limitations under the License.
 #include "xla/hlo/transforms/instruction_fusion.h"
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/hlo/utils/hlo_traversal.h"
+#include "xla/layout.h"
+#include "xla/layout_util.h"
 #include "xla/literal.h"
 #include "xla/map_util.h"
+#include "xla/permutation_util.h"
 #include "xla/primitive_util.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/ir_emission_utils.h"
@@ -918,18 +921,191 @@ bool IsBinaryElementwiseOfBroadcastParamOrConst(const HloInstruction& hlo) {
   return false;
 }
 
+// Layout-aware wrapper around ShapeTracker. Accepts and returns logical
+// dimension indices at the API boundary, while evaluating strides and
+// contiguity on the corresponding physical layouts.
+class PhysicalShapeTracker {
+ public:
+  explicit PhysicalShapeTracker(const Shape& shape)
+      : tracker_(PhysicalShape(shape)),
+        input_layout_(shape.layout()),
+        output_layout_(shape.layout()) {}
+
+  // Returns true if the transformation is the identity in both logical and
+  // physical layouts.
+  bool IsIdentity() const {
+    return tracker_.GetSteps().empty() && input_layout_ == output_layout_;
+  }
+
+  absl::Status PrependInstruction(const HloInstruction* inst) {
+    absl::Status status;
+    switch (inst->opcode()) {
+      case HloOpcode::kReshape:
+        if (!ShapeUtil::ReshapeIsBitcast(inst->operand(0)->shape(),
+                                         inst->shape())) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "Reshape is not a physical bitcast: ", inst->ToString()));
+        }
+        [[fallthrough]];
+      case HloOpcode::kBitcast:
+        status = tracker_.PrependReshape(
+            PhysicalShape(inst->operand(0)->shape()).dimensions());
+        break;
+      case HloOpcode::kTranspose:
+        status = tracker_.PrependTranspose(PhysicalTransposePermutation(inst));
+        break;
+      case HloOpcode::kBroadcast:
+        status = tracker_.PrependBroadcast(PhysicalBroadcastDimensions(inst));
+        break;
+      default:
+        return absl::InvalidArgumentError(absl::StrCat(
+            "Unsupported opcode: ", HloOpcodeString(inst->opcode())));
+    }
+    ABSL_RETURN_IF_ERROR(status);
+    input_layout_ = inst->operand(0)->shape().layout();
+    return absl::OkStatus();
+  }
+
+  absl::Status AppendInstruction(const HloInstruction* inst) {
+    absl::Status status;
+    switch (inst->opcode()) {
+      case HloOpcode::kReshape:
+        if (!ShapeUtil::ReshapeIsBitcast(inst->operand(0)->shape(),
+                                         inst->shape())) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "Reshape is not a physical bitcast: ", inst->ToString()));
+        }
+        [[fallthrough]];
+      case HloOpcode::kBitcast:
+        status =
+            tracker_.AppendReshape(PhysicalShape(inst->shape()).dimensions());
+        break;
+      case HloOpcode::kTranspose:
+        status = tracker_.AppendTranspose(PhysicalTransposePermutation(inst));
+        break;
+      case HloOpcode::kBroadcast:
+        status =
+            tracker_.AppendBroadcast(PhysicalShape(inst->shape()).dimensions(),
+                                     PhysicalBroadcastDimensions(inst));
+        break;
+      default:
+        return absl::InvalidArgumentError(absl::StrCat(
+            "Unsupported opcode: ", HloOpcodeString(inst->opcode())));
+    }
+    ABSL_RETURN_IF_ERROR(status);
+    output_layout_ = inst->shape().layout();
+    return absl::OkStatus();
+  }
+
+  // TODO(b/590412051): Take the physical transpose of a layout-changing
+  // elementwise op or copy into account when deciding whether to fuse it.
+  absl::Status PrependElementwise(const Shape& operand_shape) {
+    if (operand_shape.layout().minor_to_major() !=
+        input_layout_.minor_to_major()) {
+      return absl::InvalidArgumentError(
+          "Elementwise operand layout differs from current input layout.");
+    }
+    tracker_.SetElementType(operand_shape.element_type());
+    return absl::OkStatus();
+  }
+
+  absl::Status AppendElementwise(const Shape& user_shape) {
+    if (user_shape.layout().minor_to_major() !=
+        output_layout_.minor_to_major()) {
+      return absl::InvalidArgumentError(
+          "Elementwise user layout differs from current output layout.");
+    }
+    tracker_.SetElementType(user_shape.element_type());
+    return absl::OkStatus();
+  }
+
+  absl::StatusOr<PhysicalShapeTracker> GetInverted() const {
+    ABSL_ASSIGN_OR_RETURN(ShapeTracker inverted, tracker_.GetInverted());
+    return PhysicalShapeTracker(std::move(inverted), output_layout_,
+                                input_layout_);
+  }
+
+  std::optional<std::vector<int64_t>> MapInputDimensionsToOutputUnordered(
+      absl::Span<const int64_t> logical_input_dims) const {
+    std::optional<std::vector<int64_t>> physical_out =
+        tracker_.MapInputDimensionsToOutputUnordered(
+            MapDims(logical_input_dims,
+                    LayoutUtil::MakeLogicalToPhysical(input_layout_)));
+    if (!physical_out.has_value()) {
+      return std::nullopt;
+    }
+    std::vector<int64_t> logical_out =
+        MapDims(*physical_out, MajorToMinor(output_layout_));
+    absl::c_sort(logical_out);
+    return logical_out;
+  }
+
+  bool MapsToOneStride(absl::Span<const int64_t> logical_input_dims,
+                       bool allow_swaps = false) const {
+    return tracker_.MapsToOneStride(
+        MapDims(logical_input_dims,
+                LayoutUtil::MakeLogicalToPhysical(input_layout_)),
+        allow_swaps);
+  }
+
+ private:
+  static std::vector<int64_t> MajorToMinor(const Layout& layout) {
+    absl::Span<const int64_t> minor_to_major = layout.minor_to_major();
+    return std::vector<int64_t>(minor_to_major.rbegin(), minor_to_major.rend());
+  }
+
+  static std::vector<int64_t> MapDims(absl::Span<const int64_t> dims,
+                                      absl::Span<const int64_t> mapping) {
+    std::vector<int64_t> result;
+    result.reserve(dims.size());
+    for (int64_t d : dims) {
+      result.push_back(mapping[d]);
+    }
+    return result;
+  }
+
+  static Shape PhysicalShape(const Shape& shape) {
+    return ShapeUtil::MakeShapeWithDescendingLayoutAndSamePhysicalLayout(shape);
+  }
+
+  static std::vector<int64_t> PhysicalTransposePermutation(
+      const HloInstruction* inst) {
+    return ComposePermutations(
+        LayoutUtil::MakeLogicalToPhysical(inst->operand(0)->shape().layout()),
+        ComposePermutations(inst->dimensions(),
+                            MajorToMinor(inst->shape().layout())));
+  }
+
+  static std::vector<int64_t> PhysicalBroadcastDimensions(
+      const HloInstruction* inst) {
+    return MapDims(MapDims(MajorToMinor(inst->operand(0)->shape().layout()),
+                           inst->dimensions()),
+                   LayoutUtil::MakeLogicalToPhysical(inst->shape().layout()));
+  }
+
+  PhysicalShapeTracker(ShapeTracker tracker, Layout input_layout,
+                       Layout output_layout)
+      : tracker_(std::move(tracker)),
+        input_layout_(std::move(input_layout)),
+        output_layout_(std::move(output_layout)) {}
+
+  ShapeTracker tracker_;
+  Layout input_layout_;
+  Layout output_layout_;
+};
+
 // Holds shape tracking information for an instruction during backward BFS.
 struct TrackerInfo {
   // Tracker representing shape transformations from the instruction's output
   // to a reference shape. The reference shape is the dot operand shape, unless
   // the tracker was reset (e.g. at a concatenate), in which case it is the
   // shape at which it was reset.
-  ShapeTracker tracker;
+  PhysicalShapeTracker tracker;
   // Indicates which dot operand (LHS/0 or RHS/1) the tracker is associated
   // with.
   int64_t dot_operand_index;
   // Dot dimension categories (batch, non-contracting, contracting) of the
-  // dimensions of `tracker.output_shape()`. Degenerate dimensions may not be
+  // dimensions of the reference shape. Degenerate dimensions may not be
   // assigned to any category.
   DotOperandDims dims;
 };
@@ -971,7 +1147,7 @@ FusionDecision ShouldFuseConcat(const HloInstruction& concat,
 // minor-most physical dimension has stride 1 and a size that is at least 16
 // bytes (128 bits) and 16-byte aligned for vectorized and coalesced memory
 // loads.
-bool HasCoalescedMinorDimension(const ShapeTracker& inverted_tracker,
+bool HasCoalescedMinorDimension(const PhysicalShapeTracker& inverted_tracker,
                                 const Shape& operand_shape,
                                 absl::Span<const int64_t> dims) {
   std::optional<std::vector<int64_t>> mapped_dims =
@@ -1018,14 +1194,15 @@ FusionDecision ShouldFuseTranspose(const HloInstruction& transpose,
                                    const HloInstruction& original_transpose,
                                    const TrackerInfo& tracker) {
   const int64_t operand_index = tracker.dot_operand_index;
-  ShapeTracker transpose_tracker = tracker.tracker;
+  PhysicalShapeTracker transpose_tracker = tracker.tracker;
 
   absl::Status status = transpose_tracker.PrependInstruction(&transpose);
   if (!status.ok()) {
     return FusionDecision::Forbid(
         absl::StrCat("Failed to prepend transpose: ", status.message()));
   }
-  auto inverted_tracker = transpose_tracker.GetInverted();
+  absl::StatusOr<PhysicalShapeTracker> inverted_tracker =
+      transpose_tracker.GetInverted();
   if (!inverted_tracker.ok()) {
     return FusionDecision::Forbid(
         absl::StrCat("Failed to invert shape tracker: ",
@@ -1121,16 +1298,16 @@ std::optional<TrackerInfo> ComputeCandidateTracker(
   if (candidate_info.tracker.PrependInstruction(user).ok()) {
     return candidate_info;
   }
-  if (user->IsElementwise()) {
-    candidate_info.tracker.SetElementType(candidate->shape().element_type());
+  if (user->IsElementwise() &&
+      candidate_info.tracker.PrependElementwise(candidate->shape()).ok()) {
     return candidate_info;
   }
   // If there have been no steps added to the tracker, then the memory has not
   // changed and we can start from the candidate's shape (for example, the
   // operand of a concatenate).
-  if (user_info.tracker.GetSteps().empty() &&
+  if (user_info.tracker.IsIdentity() &&
       HloPredicateIsOp<HloOpcode::kConcatenate, HloOpcode::kSlice>(user)) {
-    candidate_info.tracker = ShapeTracker(candidate->shape());
+    candidate_info.tracker = PhysicalShapeTracker(candidate->shape());
     CHECK_OK(candidate_info.dims.SetShape(candidate->shape()));
     return candidate_info;
   }
@@ -1154,7 +1331,7 @@ bool UserCanAbsorbTranspose(const HloInstruction& transpose) {
 FusionDecision ShouldFuseUserTranspose(const HloInstruction& transpose,
                                        const HloInstruction& original_transpose,
                                        const HloInstruction& fusion,
-                                       const ShapeTracker& tracker) {
+                                       const PhysicalShapeTracker& tracker) {
   const HloInstruction* dot = hlo_query::GetFirstInstructionWithOpcode(
       *fusion.fused_instructions_computation(),
       {HloOpcode::kDot, HloOpcode::kScaledDot});
@@ -1186,7 +1363,7 @@ FusionDecision ShouldFuseUserTranspose(const HloInstruction& transpose,
   absl::InlinedVector<int64_t, 4> rhs_nc_dims(num_rhs_nc);
   absl::c_iota(rhs_nc_dims, num_batch + num_lhs_nc);
 
-  ShapeTracker transpose_tracker = tracker;
+  PhysicalShapeTracker transpose_tracker = tracker;
   if (!transpose_tracker.AppendInstruction(&transpose).ok()) {
     return FusionDecision::Forbid("Failed to append transpose to tracker.");
   }
@@ -1212,27 +1389,28 @@ FusionDecision ShouldFuseUserTranspose(const HloInstruction& transpose,
 }
 
 // Propagates shape tracking information forward from the dot output to `user`.
-// Returns the updated ShapeTracker if propagation is successful, or nullopt if
-// propagation fails.
-std::optional<ShapeTracker> ComputeUserTracker(
-    const HloInstruction* user, std::optional<ShapeTracker> current_tracker) {
+// Returns the updated PhysicalShapeTracker if propagation is successful, or
+// nullopt if propagation fails.
+std::optional<PhysicalShapeTracker> ComputeUserTracker(
+    const HloInstruction* user,
+    std::optional<PhysicalShapeTracker> current_tracker) {
   if (!current_tracker.has_value()) {
     return std::nullopt;
   }
   if (current_tracker->AppendInstruction(user).ok()) {
     return current_tracker;
   }
-  if (user->IsElementwise()) {
-    current_tracker->SetElementType(user->shape().element_type());
+  if (user->IsElementwise() &&
+      current_tracker->AppendElementwise(user->shape()).ok()) {
     return current_tracker;
   }
   return std::nullopt;
 }
 
-FusionDecision ShouldFuseUser(const HloInstruction* user,
-                              const HloInstruction& original_user,
-                              const HloInstruction* fusion,
-                              const std::optional<ShapeTracker>& tracker) {
+FusionDecision ShouldFuseUser(
+    const HloInstruction* user, const HloInstruction& original_user,
+    const HloInstruction* fusion,
+    const std::optional<PhysicalShapeTracker>& tracker) {
   switch (user->opcode()) {
     case HloOpcode::kTranspose:
       if (!tracker.has_value()) {
@@ -1414,7 +1592,7 @@ absl::StatusOr<std::variant<Fusion, FusionDecision>> CreateTileableFusion(
       if (!dims.ok()) {
         return FusionDecision::Forbid("Failed to get dot operand dims.");
       }
-      tracker = TrackerInfo{ShapeTracker(operand->shape()), i, *dims};
+      tracker = TrackerInfo{PhysicalShapeTracker(operand->shape()), i, *dims};
     }
     queue.push({operand, std::move(tracker)});
   }
@@ -1447,7 +1625,8 @@ absl::StatusOr<std::variant<Fusion, FusionDecision>> CreateTileableFusion(
   }
 
   // Initialize tracker for dot users.
-  std::optional<ShapeTracker> epilogue_tracker = ShapeTracker(dot->shape());
+  std::optional<PhysicalShapeTracker> epilogue_tracker =
+      PhysicalShapeTracker(dot->shape());
 
   // Fuse in users until we cannot tile or reach the root.
   while (!fusion->IsRoot()) {
