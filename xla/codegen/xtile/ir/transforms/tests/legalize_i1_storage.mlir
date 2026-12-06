@@ -116,3 +116,21 @@ xtile.entry_func @unhandled_i1_memref_consumer(%in: memref<4x8xi1>, %pid: index)
   func.call @consume(%t) : (memref<8x4xi1, strided<[1, 8]>>) -> ()
   xtile.return
 }
+
+// -----
+
+// CHECK-LABEL: xtile.entry_func @i1_reinterpret_cast(
+// CHECK-SAME:    %[[IN:[^:]+]]: memref<64xi8>, %[[TBL:[^:]+]]: memref<2xi64>, %[[PID:[^:]+]]: index)
+xtile.entry_func @i1_reinterpret_cast(%in: memref<64xi1>, %tbl: memref<2xi64>, %pid: index) {
+  // CHECK-NOT: builtin.unrealized_conversion_cast
+  // CHECK: %[[R0:.*]] = memref.reinterpret_cast %[[IN]] to offset: [%[[PID]]], sizes: [32], strides: [1] : memref<64xi8> to memref<32xi8, strided<[1], offset: ?>>
+  // CHECK: %[[S:.*]] = xtile.select_buffer %[[TBL]][%[[PID]]] : memref<2xi64> -> memref<64xi8>
+  // CHECK: %[[R1:.*]] = memref.reinterpret_cast %[[S]] to offset: [%[[PID]]], sizes: [32], strides: [1] : memref<64xi8> to memref<32xi8, strided<[1], offset: ?>>
+  // CHECK: xtile.insert %{{.*}} into %[[R1]]
+  %r0 = memref.reinterpret_cast %in to offset: [%pid], sizes: [32], strides: [1] : memref<64xi1> to memref<32xi1, strided<[1], offset: ?>>
+  %t0 = xtile.extract %r0[%pid] [4] [1] : memref<32xi1, strided<[1], offset: ?>> -> tensor<4xi1>
+  %s = xtile.select_buffer %tbl[%pid] : memref<2xi64> -> memref<64xi1>
+  %r1 = memref.reinterpret_cast %s to offset: [%pid], sizes: [32], strides: [1] : memref<64xi1> to memref<32xi1, strided<[1], offset: ?>>
+  xtile.insert %t0 into %r1[%pid] [4] [1] : tensor<4xi1> -> memref<32xi1, strided<[1], offset: ?>>
+  xtile.return
+}

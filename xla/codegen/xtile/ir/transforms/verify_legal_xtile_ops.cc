@@ -19,11 +19,13 @@ limitations under the License.
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinDialect.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OperationSupport.h"
@@ -32,6 +34,7 @@ limitations under the License.
 #include "mlir/Transforms/DialectConversion.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "xla/codegen/emitters/ir/xla_dialect.h"
+#include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/codegen/xtile/ir/transforms/passes.h"  // IWYU pragma: keep
 #include "xla/codegen/xtile/ir/xtile_dialect.h"
 
@@ -134,6 +137,19 @@ std::optional<absl::string_view> IsLegalOp(mlir::Operation* op) {
 
   if (mlir::isa<mlir::stablehlo::StablehloDialect>(dialect)) {
     return IsLegalStablehloOp(op);
+  }
+
+  if (auto cast = mlir::dyn_cast<mlir::memref::ReinterpretCastOp>(op)) {
+    mlir::MemRefType result_type = cast.getType();
+    if (!mlir::isa<mlir::MemRefType>(cast.getSource().getType()) ||
+        !result_type.hasStaticShape() ||
+        mlir::isa<mlir::ComplexType>(result_type.getElementType())) {
+      return "requires static-shape non-complex ranked memref";
+    }
+    if (!GetPermutationMinorToMajor(result_type).ok()) {
+      return "result layout must be a contiguous permutation";
+    }
+    return std::nullopt;
   }
 
   return "unsupported op";

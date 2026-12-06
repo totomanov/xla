@@ -361,3 +361,41 @@ xtile.entry_func @barrier_consumer(
   xtile.barrier %signal_buffers, %rank, %epoch, %tile_id <barrier_mode = consumer_symmetric, signal_stride = 4, barrier_index = 0> : memref<2xi64>
   xtile.return
 }
+
+// -----
+
+// CHECK-LABEL: @reinterpret_cast_with_and_without_offset
+xtile.entry_func @reinterpret_cast_with_and_without_offset(%src: memref<128xf32>, %dst: memref<128xf32>, %offset: index) {
+  // CHECK-SAME: (%[[SRC:.*]]: !tt.ptr<f32>, %[[DST:.*]]: !tt.ptr<f32>)
+  // CHECK-NOT: memref.reinterpret_cast
+  // CHECK: %[[C8:.*]] = arith.constant 8 : i64
+  // CHECK: %[[C12:.*]] = arith.constant 12 : i64
+  // CHECK: %[[OFF0:.*]] = arith.index_cast %{{.*}} : index to i64
+  // CHECK: %[[P0:.*]] = tt.addptr %[[SRC]], %[[OFF0]] : !tt.ptr<f32>, i64
+  // CHECK: %[[T0:.*]] = triton_xla.extract from %[[P0]] as memref<64xf32, #xtile.layout<[0]>> [0] [4] [1] : tensor<4xf32>
+  // CHECK: triton_xla.insert %[[T0]] into %[[DST]] as memref<64xf32, #xtile.layout<[0]>> [0] [4] [1] : tensor<4xf32>
+  // CHECK: %[[P1:.*]] = tt.addptr %[[SRC]], %[[C8]] : !tt.ptr<f32>, i64
+  // CHECK: triton_xla.extract from %[[P1]] as memref<64xf32, #xtile.layout<[0]>> [0] [4] [1] : tensor<4xf32>
+  // CHECK: %[[P2:.*]] = tt.addptr %[[SRC]], %[[C12]] : !tt.ptr<f32>, i64
+  // CHECK: triton_xla.extract from %[[P2]] as memref<4x8xf32, #xtile.layout<[1, 0]>> [0, 0] [4, 4] [1, 1] : tensor<4x4xf32>
+  %c0 = arith.constant 0 : index
+  %0 = memref.reinterpret_cast %src to offset: [%offset], sizes: [64], strides: [1] : memref<128xf32> to memref<64xf32, strided<[1], offset: ?>>
+  %t0 = xtile.extract %0[%c0] [4] [1] : memref<64xf32, strided<[1], offset: ?>> -> tensor<4xf32>
+  %1 = memref.reinterpret_cast %dst to offset: [0], sizes: [64], strides: [1] : memref<128xf32> to memref<64xf32, strided<[1], offset: 0>>
+  xtile.insert %t0 into %1[%c0] [4] [1] : tensor<4xf32> -> memref<64xf32, strided<[1], offset: 0>>
+  %chain = memref.reinterpret_cast %0 to offset: [8], sizes: [64], strides: [1] : memref<64xf32, strided<[1], offset: ?>> to memref<64xf32, strided<[1], offset: 8>>
+  %t1 = xtile.extract %chain[%c0] [4] [1] : memref<64xf32, strided<[1], offset: 8>> -> tensor<4xf32>
+  %m2d = memref.reinterpret_cast %src to offset: [%offset], sizes: [8, 4], strides: [4, 1] : memref<128xf32> to memref<8x4xf32, strided<[4, 1], offset: ?>>
+  %tr = memref.transpose %m2d (d0, d1) -> (d1, d0) : memref<8x4xf32, strided<[4, 1], offset: ?>> to memref<4x8xf32, strided<[1, 4], offset: ?>>
+  %chain_tr = memref.reinterpret_cast %tr to offset: [12], sizes: [4, 8], strides: [8, 1] : memref<4x8xf32, strided<[1, 4], offset: ?>> to memref<4x8xf32, strided<[8, 1], offset: 12>>
+  %t3 = xtile.extract %chain_tr[%c0, %c0] [4, 4] [1, 1] : memref<4x8xf32, strided<[8, 1], offset: 12>> -> tensor<4x4xf32>
+  xtile.return
+}
+
+// -----
+
+func.func @unlegalized_i1_reinterpret_cast_fails(%src: memref<128xi1>, %offset: index) -> memref<64xi1, strided<[1], offset: ?>> {
+  // expected-error@+1 {{'memref.reinterpret_cast' op unlegalized i1 storage; run xtile-legalize-i1-storage first}}
+  %0 = memref.reinterpret_cast %src to offset: [%offset], sizes: [64], strides: [1] : memref<128xi1> to memref<64xi1, strided<[1], offset: ?>>
+  return %0 : memref<64xi1, strided<[1], offset: ?>>
+}

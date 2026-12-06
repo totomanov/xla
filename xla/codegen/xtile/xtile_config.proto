@@ -17,6 +17,30 @@ syntax = "proto3";
 
 package xla.xtile;
 
+import "xla/xla_data.proto";
+
+// Backend configuration for __xtile$peer_store and __xtile$peer_load custom
+// calls on a [W, ...] tensor where dim 0 indexes the W peer GPUs:
+// - __xtile$peer_store(x) writes slice x[p] into GPU p's scratch at this
+//   rank.
+// - __xtile$peer_load(store) reads this GPU's scratch so slice y[s] came
+//   from GPU s.
+message PeerOpConfig {
+  // Which scratch buffer to use. A peer_load uses the same `slot` as the
+  // peer_store it reads from. Non-negative.
+  int64 slot = 1;
+  // If true, the slot has two copies, and consecutive launches alternate
+  // between them, so one launch can start writing before the previous launch's
+  // readers are done.
+  bool double_buffered = 2;
+  // The GPUs that take part, as in HLO collectives. Dim 0 of the op's shape has
+  // the size of one group.
+  repeated xla.ReplicaGroup replica_groups = 3;
+  // How to read replica_groups (replica IDs vs. global device IDs), as in HLO
+  // collectives.
+  xla.CollectiveOpGroupMode group_mode = 4;
+}
+
 // Output tile sizes for a fusion root.
 message Tile {
   // The output tile sizes of the associated fusion root. The length of this
