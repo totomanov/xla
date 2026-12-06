@@ -195,6 +195,9 @@ absl::Status TilingSpace::ProcessInstruction(const HloInstruction& hlo) {
     case HloOpcode::kDynamicSlice:
       ProcessDynamicSlice(hlo);
       break;
+    case HloOpcode::kDynamicUpdateSlice:
+      ProcessDynamicUpdateSlice(hlo);
+      break;
     case HloOpcode::kGather:
       return ProcessGather(hlo);
     case HloOpcode::kGetTupleElement:
@@ -429,6 +432,21 @@ void TilingSpace::ProcessDynamicSlice(const HloInstruction& hlo) {
   for (auto [dim, slice_size] : llvm::enumerate(ds->dynamic_slice_sizes())) {
     AppendRTVar(&hlo, dim + first_index_num, ds->operand(dim + first_index_num),
                 input_shape.dimensions(dim) - slice_size);
+  }
+}
+
+// Add offsets of dynamic update slice.
+void TilingSpace::ProcessDynamicUpdateSlice(const HloInstruction& hlo) {
+  const auto* dus = Cast<HloDynamicUpdateSliceInstruction>(&hlo);
+  const int64_t first_index_num = dus->first_index_operand_number();
+  const Shape& input_shape = dus->operand(0)->shape();
+  const Shape& update_shape = dus->update()->shape();
+  for (auto [dim, update_size] : llvm::enumerate(update_shape.dimensions())) {
+    const int64_t operand_id = dim + first_index_num;
+    CHECK(dus->operand(operand_id)->shape().dimensions().empty())
+        << "b/118437727: Old form, not supported.";
+    AppendRTVar(&hlo, operand_id, dus->operand(operand_id),
+                input_shape.dimensions(dim) - update_size);
   }
 }
 
