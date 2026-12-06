@@ -150,21 +150,34 @@ class MemoryPressureMetadata {
     return it->second;
   }
 
-  absl::Span<const HloBuffer::Id> allocated_buffer_ids(
-      const HloInstruction* i) const {
+  struct NodePressureInfo {
+    absl::Span<const HloBuffer::Id> allocated_buffers;
+    absl::Span<const HloBuffer::Id> released_buffers;
+    bool has_non_fusion_called_computations = false;
+  };
+
+  // Returns allocated/released buffer spans and whether `i` has any non-fusion
+  // called computations in a single instruction_ids_ lookup.
+  NodePressureInfo GetNodePressureInfo(const HloInstruction* i) const {
     auto it = instruction_ids_.find(i);
     CHECK(it != instruction_ids_.end());
-    NodeAllocReleaseSpan s = alloc_release_spans_[it->second];
-    return absl::MakeSpan(alloc_release_ids_).subspan(s.start, s.num_alloc);
+    const NodeAllocReleaseSpan& s = alloc_release_spans_[it->second];
+    absl::Span<const HloBuffer::Id> all(alloc_release_ids_);
+    return {
+        all.subspan(s.start, s.num_alloc),
+        all.subspan(s.start + s.num_alloc, s.num_release),
+        s.has_non_fusion_called_computations,
+    };
+  }
+
+  absl::Span<const HloBuffer::Id> allocated_buffer_ids(
+      const HloInstruction* i) const {
+    return GetNodePressureInfo(i).allocated_buffers;
   }
 
   absl::Span<const HloBuffer::Id> released_buffer_ids(
       const HloInstruction* i) const {
-    auto it = instruction_ids_.find(i);
-    CHECK(it != instruction_ids_.end());
-    NodeAllocReleaseSpan s = alloc_release_spans_[it->second];
-    return absl::MakeSpan(alloc_release_ids_)
-        .subspan(s.start + s.num_alloc, s.num_release);
+    return GetNodePressureInfo(i).released_buffers;
   }
 
   int64_t num_buffers() const {
@@ -227,7 +240,8 @@ class MemoryPressureMetadata {
   absl::flat_hash_map<const HloInstruction*, int32_t> instruction_ids_;
 
   // Combined vector of buffers allocated/released by each node.
-  // See allocated_buffer_ids() and released_buffer_ids().
+  // See GetNodePressureInfo(), allocated_buffer_ids(), and
+  // released_buffer_ids().
   std::vector<HloBuffer::Id> alloc_release_ids_;
 
   // Information kept per node that identifies allocated/released buffers.
@@ -235,9 +249,12 @@ class MemoryPressureMetadata {
     // Allocated buffers in alloc_release_ids_[start,start+num_alloc).
     // Released buffers in
     // alloc_release_ids_[start+num_alloc,start+num_alloc+num_release)
-    uint32_t start;
-    uint32_t num_alloc;
-    uint32_t num_release;
+    uint32_t start = 0;
+    uint32_t num_alloc = 0;
+    uint32_t num_release = 0;
+    // Cached so hot callers skip called_computations() / IsFusionComputation()
+    // checks on elementwise and fusion instructions.
+    bool has_non_fusion_called_computations = false;
   };
 
   // Mapping from dense instruction id to span information within
