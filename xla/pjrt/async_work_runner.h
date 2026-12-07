@@ -21,6 +21,7 @@ limitations under the License.
 #include "absl/base/macros.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/types/span.h"
+#include "tsl/platform/context.h"
 #include "xla/tsl/concurrency/async_value.h"
 #include "xla/tsl/concurrency/executor.h"
 #include "xla/tsl/concurrency/ref_count.h"
@@ -34,13 +35,17 @@ class AsyncWorkRunner : public tsl::Executor {
   AsyncWorkRunner() = default;
   ~AsyncWorkRunner() override = default;
 
-  // Executes `task` when all dependencies become ready.
+  // Executes `task` when all dependencies become ready. The task runs under the
+  // caller's context, even if `Execute` runs it on a thread that does not carry
+  // that context.
   void ExecuteWhenReady(
       absl::Span<const tsl::RCReference<tsl::AsyncValue>> dependencies,
       Task task) {
-    tsl::RunWhenReady(dependencies, [this, task = std::move(task)]() mutable {
-      Execute(std::move(task));
-    });
+    tsl::RunWhenReady(
+        dependencies,
+        [this, task = tsl::WithCurrentContext(std::move(task))]() mutable {
+          Execute(std::move(task));
+        });
   }
 
   ABSL_DEPRECATE_AND_INLINE()

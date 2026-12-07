@@ -19,6 +19,7 @@ limitations under the License.
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/types/span.h"
+#include "tsl/platform/context.h"
 #include "xla/pjrt/device_event.h"
 #include "xla/tsl/concurrency/executor.h"
 
@@ -51,10 +52,17 @@ class ScopedLauncher {
   tsl::Executor* executor_ = nullptr;
 };
 
-// Executes `task` on `executor` when all `events` are ready.
+// Executes `task` on `executor` when all `events` are ready. The task runs
+// under the caller's context, even if `executor` runs it on a thread that does
+// not carry that context.
 inline void ExecuteWhenReady(absl::Span<const PjRtDeviceEventRef> events,
                              tsl::Executor* executor,
                              tsl::Executor::Task task) {
+  // Without an executor, the task runs inline under the caller's context, which
+  // `AsyncValue` restores if the task has to wait for `events`.
+  if (executor != nullptr) {
+    task = tsl::WithCurrentContext(std::move(task));
+  }
   ScopedLauncher launcher_(std::move(task), executor);
   launcher_.AddDependency(events);
 }
@@ -62,6 +70,11 @@ inline void ExecuteWhenReady(absl::Span<const PjRtDeviceEventRef> events,
 inline void ExecuteWhenReady(PjRtDeviceEventSpan events,
                              tsl::Executor* executor,
                              tsl::Executor::Task task) {
+  // Without an executor, the task runs inline under the caller's context, which
+  // `AsyncValue` restores if the task has to wait for `events`.
+  if (executor != nullptr) {
+    task = tsl::WithCurrentContext(std::move(task));
+  }
   ScopedLauncher launcher_(std::move(task), executor);
   launcher_.AddDependency(events);
 }
