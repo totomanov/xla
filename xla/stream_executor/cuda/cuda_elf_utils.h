@@ -21,8 +21,11 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <utility>
+#include <variant>
 #include <vector>
 
+#include "absl/base/attributes.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
@@ -80,12 +83,56 @@ absl::StatusOr<CudaComputeCapability> CudaElfSmArch(const Elf64_Ehdr& header);
 bool CanRunOn(const CudaComputeCapability& kernel_cc,
               const CudaComputeCapability& gpu_cc);
 
-// Walks the `fatbin` and returns the CUBIN ELF for the
-// architecture matching `cc`, as a sub-span of `fatbin`. Returns a
-// NotFoundError status if no matching CUBIN is present, listing any
-// architectures found.
-absl::StatusOr<absl::Span<const uint8_t>> FindCubinForArch(
-    absl::Span<const uint8_t> fatbin, const CudaComputeCapability& cc);
+// Holds a CUBIN ELF image either as a non-owning view into an uncompressed
+// buffer or as an owning byte vector (for example, after decompressing a
+// compressed fatbinary entry).
+class CubinBytes {
+ public:
+  explicit CubinBytes(absl::Span<const uint8_t> borrowed)
+      : storage_(borrowed) {}
+  explicit CubinBytes(std::vector<uint8_t> owned)
+      : storage_(std::move(owned)) {}
+
+  absl::Span<const uint8_t> span() const ABSL_ATTRIBUTE_LIFETIME_BOUND {
+    return std::visit(
+        [](const auto& bytes) -> absl::Span<const uint8_t> { return bytes; },
+        storage_);
+  }
+
+  const uint8_t* data() const ABSL_ATTRIBUTE_LIFETIME_BOUND {
+    return span().data();
+  }
+
+  size_t size() const { return span().size(); }
+  bool empty() const { return span().empty(); }
+  bool is_owned() const {
+    return std::holds_alternative<std::vector<uint8_t>>(storage_);
+  }
+
+  // Returns an owning byte vector, moving the underlying buffer if owned or
+  // copying the viewed bytes if borrowed.
+  std::vector<uint8_t> TakeOwned() && {
+    if (std::vector<uint8_t>* owned =
+            std::get_if<std::vector<uint8_t>>(&storage_)) {
+      return std::move(*owned);
+    }
+    absl::Span<const uint8_t> borrowed =
+        std::get<absl::Span<const uint8_t>>(storage_);
+    return std::vector<uint8_t>(borrowed.begin(), borrowed.end());
+  }
+
+ private:
+  std::variant<absl::Span<const uint8_t>, std::vector<uint8_t>> storage_;
+};
+
+// Walks the `fatbin` and returns the CUBIN ELF for the architecture matching
+// `cc`. Returns a non-owning view into `fatbin` when the matching entry is
+// uncompressed, or an owning buffer after decompressing LZ4- or Zstd-compressed
+// entries. Returns a NotFoundError status if no matching CUBIN is present,
+// listing any architectures found.
+absl::StatusOr<CubinBytes> FindCubinForArch(absl::Span<const uint8_t> fatbin
+                                                ABSL_ATTRIBUTE_LIFETIME_BOUND,
+                                            const CudaComputeCapability& cc);
 
 // Walks the CUDA fatbinary container `fatbin` and returns the unique compute
 // capabilities (including any accelerated or family-compatible feature

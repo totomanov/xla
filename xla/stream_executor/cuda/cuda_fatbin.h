@@ -43,11 +43,13 @@ constexpr uint32_t kFatbinMagicLegacy = 0x00101001;
 constexpr uint16_t kFatbinKindPtx = 0x0001;
 constexpr uint16_t kFatbinKindElf = 0x0002;
 constexpr uint16_t kFatbinKindElfAlt = 0x0010;
+constexpr uint16_t kFatbinKindConcat = 0x0100;
 
 // Flags for FatEntryHeader.
 constexpr uint64_t kFatbinFlag64Bit = 0x00000001;
 constexpr uint64_t kFatbinFlagDebug = 0x00000002;
-constexpr uint64_t kFatbinFlagCompressed = 0x00002000;
+constexpr uint64_t kFatbinFlagCompressedLz4 = 0x00002000;
+constexpr uint64_t kFatbinFlagCompressedZstd = 0x00008000;
 constexpr uint64_t kFatbinFlagAccelerated = 0x00100000;
 constexpr uint64_t kFatbinFlagFamilyCompatible = 0x00200000;
 
@@ -122,7 +124,7 @@ struct FatEntryHeader {
   uint32_t arch;               // Target SM architecture (e.g. 70, 80, 90, 100)
   uint32_t obj_name_offset;    // Offset to object/symbol name
   uint32_t obj_name_len;       // Length of object/symbol name
-  uint64_t flags;              // Flags (bit 13 = compressed)
+  uint64_t flags;              // Flags (bit 13 = LZ4, bit 15 = Zstd)
   uint64_t zero;               // Reserved / padding
   uint64_t decompressed_size;  // Decompressed size (if compressed)
 };

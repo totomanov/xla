@@ -19,8 +19,11 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "absl/base/no_destructor.h"
 #include "absl/base/thread_annotations.h"
@@ -38,8 +41,9 @@ limitations under the License.
 namespace stream_executor::cuda {
 namespace {
 
-// Captured fatbin blob together with the mangled kernel name.
+// Captured fatbin blob together with its handle and mangled kernel name.
 struct FatbinAndName {
+  void** fatbin_handle;
   absl::Span<const uint8_t> fatbin;
   absl::string_view name;
 };
@@ -50,11 +54,24 @@ class KernelRegistry {
   void RegisterCudaRuntimeKernel(void** handle, const void* host_fun,
                                  absl::string_view name);
   absl::StatusOr<FatbinAndName> FindFatbinAndName(const void* host_fun) const;
+  absl::StatusOr<CudaRuntimeKernel> FindCudaRuntimeKernel(
+      const void* host_fun, const CudaComputeCapability& compute_capability);
 
  private:
   struct RegisteredKernel {
     void** fatbin_handle;
     std::string name;
+  };
+  struct CubinCacheKey {
+    void** fatbin_handle;
+    CudaComputeCapability compute_capability;
+
+    bool operator==(const CubinCacheKey&) const = default;
+    template <typename H>
+    friend H AbslHashValue(H state, const CubinCacheKey& key) {
+      return H::combine(std::move(state), key.fatbin_handle,
+                        key.compute_capability);
+    }
   };
 
   mutable absl::Mutex mutex_;
@@ -62,6 +79,11 @@ class KernelRegistry {
       ABSL_GUARDED_BY(mutex_);
   absl::flat_hash_map<const void*, RegisteredKernel> kernel_map_
       ABSL_GUARDED_BY(mutex_);
+  // Owns decompressed CUBINs extracted from compressed fatbinaries so returned
+  // spans remain valid for the lifetime of the process. Wrapping each buffer in
+  // unique_ptr preserves pointer stability across flat_hash_map rehashes.
+  absl::flat_hash_map<CubinCacheKey, std::unique_ptr<std::vector<uint8_t>>>
+      decompressed_cubin_cache_ ABSL_GUARDED_BY(mutex_);
 };
 
 void KernelRegistry::RegisterFatBinary(void** handle, const void* fat_cubin) {
@@ -110,7 +132,41 @@ absl::StatusOr<FatbinAndName> KernelRegistry::FindFatbinAndName(
         k_it->second.name, static_cast<const void*>(fat_handle)));
   }
 
-  return FatbinAndName{f_it->second, k_it->second.name};
+  return FatbinAndName{fat_handle, f_it->second, k_it->second.name};
+}
+
+absl::StatusOr<CudaRuntimeKernel> KernelRegistry::FindCudaRuntimeKernel(
+    const void* host_fun, const CudaComputeCapability& compute_capability) {
+  ABSL_ASSIGN_OR_RETURN(FatbinAndName fatbin_and_name,
+                        FindFatbinAndName(host_fun));
+  const CubinCacheKey cache_key{fatbin_and_name.fatbin_handle,
+                                compute_capability};
+  {
+    absl::MutexLock lock(mutex_);
+    auto it = decompressed_cubin_cache_.find(cache_key);
+    if (it != decompressed_cubin_cache_.end()) {
+      return CudaRuntimeKernel{*it->second, fatbin_and_name.name};
+    }
+  }
+
+  // Decompress outside the lock so concurrent lookups do not serialize on
+  // decompression.
+  ABSL_ASSIGN_OR_RETURN(
+      CubinBytes cubin,
+      FindCubinForArch(fatbin_and_name.fatbin, compute_capability),
+      _ << " for kernel '" << fatbin_and_name.name << "'");
+  if (!cubin.is_owned()) {
+    return CudaRuntimeKernel{cubin.span(), fatbin_and_name.name};
+  }
+
+  absl::MutexLock lock(mutex_);
+  auto [it, inserted] =
+      decompressed_cubin_cache_.try_emplace(cache_key, nullptr);
+  if (inserted) {
+    it->second =
+        std::make_unique<std::vector<uint8_t>>(std::move(cubin).TakeOwned());
+  }
+  return CudaRuntimeKernel{*it->second, fatbin_and_name.name};
 }
 
 KernelRegistry& GetKernelRegistry() {
@@ -128,24 +184,15 @@ absl::StatusOr<CudaRuntimeKernel> FindCudaRuntimeKernel(const void* host_fun) {
 
 absl::StatusOr<CudaRuntimeKernel> FindCudaRuntimeKernel(
     const void* host_fun, const CudaComputeCapability& compute_capability) {
-  ABSL_ASSIGN_OR_RETURN(FatbinAndName fatbin_and_name,
-                        GetKernelRegistry().FindFatbinAndName(host_fun));
-  ABSL_ASSIGN_OR_RETURN(
-      absl::Span<const uint8_t> cubin,
-      FindCubinForArch(fatbin_and_name.fatbin, compute_capability),
-      _ << " for kernel '" << fatbin_and_name.name << "'");
-  return CudaRuntimeKernel{cubin, fatbin_and_name.name};
+  return GetKernelRegistry().FindCudaRuntimeKernel(host_fun,
+                                                   compute_capability);
 }
 
 absl::StatusOr<CudaKernelFuncAttributes> FindCudaRuntimeKernelFuncAttributes(
     const void* host_fun, const CudaComputeCapability& compute_capability) {
-  ABSL_ASSIGN_OR_RETURN(FatbinAndName fatbin_and_name,
-                        GetKernelRegistry().FindFatbinAndName(host_fun));
-  ABSL_ASSIGN_OR_RETURN(
-      absl::Span<const uint8_t> cubin,
-      FindCubinForArch(fatbin_and_name.fatbin, compute_capability),
-      _ << " for kernel '" << fatbin_and_name.name << "'");
-  return ParseFuncAttributesFromCubin(cubin, fatbin_and_name.name,
+  ABSL_ASSIGN_OR_RETURN(CudaRuntimeKernel kernel,
+                        FindCudaRuntimeKernel(host_fun, compute_capability));
+  return ParseFuncAttributesFromCubin(kernel.cubin, kernel.name,
                                       compute_capability);
 }
 

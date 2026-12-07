@@ -133,19 +133,19 @@ absl::StatusOr<internal::CubSortTypeKernelRefs> GetTypeKernelRefs(
 absl::StatusOr<stream_executor::KernelLoaderSpec> LoadCubinSpec(
     internal::KernelHostRef ref,
     const stream_executor::CudaComputeCapability& compute_capability) {
+  absl::StatusOr<stream_executor::cuda::CudaRuntimeKernel> cubin_kernel =
+      stream_executor::cuda::FindCudaRuntimeKernel(ref.host_fun,
+                                                   compute_capability);
+  if (cubin_kernel.ok()) {
+    return stream_executor::KernelLoaderSpec::CreateCudaCubinInMemorySpec(
+        cubin_kernel->cubin, std::string(cubin_kernel->name), ref.arity);
+  }
+  if (!absl::IsNotFound(cubin_kernel.status())) {
+    return cubin_kernel.status();
+  }
   ABSL_ASSIGN_OR_RETURN(
       stream_executor::cuda::CudaRuntimeKernel fatbin_kernel,
       stream_executor::cuda::FindCudaRuntimeKernel(ref.host_fun));
-  absl::StatusOr<absl::Span<const uint8_t>> cubin =
-      stream_executor::cuda::FindCubinForArch(fatbin_kernel.cubin,
-                                              compute_capability);
-  if (cubin.ok()) {
-    return stream_executor::KernelLoaderSpec::CreateCudaCubinInMemorySpec(
-        *cubin, std::string(fatbin_kernel.name), ref.arity);
-  }
-  if (!absl::IsNotFound(cubin.status())) {
-    return cubin.status();
-  }
   // Fall back to the full fatbinary (which embeds PTX for driver JIT) when
   // no precompiled single-arch CUBIN matches `compute_capability` (for
   // example, targeting GB300 sm_103a or sm_120 with compute_100/compute_120
