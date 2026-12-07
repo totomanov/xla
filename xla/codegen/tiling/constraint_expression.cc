@@ -99,6 +99,45 @@ bool IsConjunctionSatisfied(const ConjointConstraints& conjunction,
   });
 }
 
+// Returns `expr` with `target_var` remapped to variable 0 if `expr` only
+// references `target_var` (or no variables), and `std::nullopt` otherwise.
+std::optional<SymbolicExpr> RemapSingleVarToZero(SymbolicExpr expr,
+                                                 VariableID target_var) {
+  switch (expr.GetType()) {
+    case SymbolicExprType::kConstant:
+      return expr;
+    case SymbolicExprType::kVariable:
+      if (expr.GetValue() != target_var) {
+        return std::nullopt;
+      }
+      return target_var == 0 ? expr
+                             : CreateSymbolicVariable(0, expr.GetContext());
+    case SymbolicExprType::kAdd:
+    case SymbolicExprType::kMul:
+    case SymbolicExprType::kFloorDiv:
+    case SymbolicExprType::kCeilDiv:
+    case SymbolicExprType::kMod:
+    case SymbolicExprType::kMin:
+    case SymbolicExprType::kMax: {
+      std::optional<SymbolicExpr> new_lhs =
+          RemapSingleVarToZero(expr.GetLHS(), target_var);
+      if (!new_lhs.has_value()) {
+        return std::nullopt;
+      }
+      std::optional<SymbolicExpr> new_rhs =
+          RemapSingleVarToZero(expr.GetRHS(), target_var);
+      if (!new_rhs.has_value()) {
+        return std::nullopt;
+      }
+      if (*new_lhs == expr.GetLHS() && *new_rhs == expr.GetRHS()) {
+        return expr;
+      }
+      return CreateSymbolicBinaryOp(expr.GetType(), *new_lhs, *new_rhs,
+                                    expr.GetContext());
+    }
+  }
+}
+
 }  // namespace
 
 ConstraintExpression operator&&(const ConstraintExpression& first,
@@ -190,6 +229,45 @@ bool ConstraintExpression::IsSatisfiedBy(
       disjoint_conjoint_constraints_, [&](const auto& conjunction) {
         return IsConjunctionSatisfied(conjunction, dim_values);
       });
+}
+
+ConstraintExpression ConstraintExpression::ExtractNecessaryConstraintsForVar(
+    int64_t var_id) const {
+  CHECK_GE(var_id, 0) << "Variable ID must be non-negative.";
+
+  if (!is_satisfiable_) {
+    return GetUnsatisfiable();
+  }
+  if (IsAlwaysSatisfied()) {
+    return GetAlwaysSatisfied();
+  }
+
+  ConstraintExpression result(/*is_satisfiable=*/true);
+  result.disjoint_conjoint_constraints_.reserve(
+      disjoint_conjoint_constraints_.size());
+
+  for (const ConjointConstraints& conjunction :
+       disjoint_conjoint_constraints_) {
+    ConjointConstraints extracted_conjunction;
+    for (const Constraint& constraint : conjunction) {
+      if (std::optional<SymbolicExpr> remapped =
+              RemapSingleVarToZero(constraint.expr, var_id)) {
+        extracted_conjunction.push_back(
+            Constraint{*remapped, constraint.interval});
+      }
+    }
+    // If all constraints in this conjunction were dropped, the projected
+    // conjunction is trivially true, so the entire disjunction is always
+    // satisfied (meaning that the variable is unconstrained).
+    if (extracted_conjunction.empty()) {
+      return GetAlwaysSatisfied();
+    }
+    result.disjoint_conjoint_constraints_.push_back(
+        std::move(extracted_conjunction));
+  }
+
+  result.Simplify();
+  return result;
 }
 
 void ConstraintExpression::PrintUnsatisfiedConstraints(

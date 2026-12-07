@@ -54,6 +54,7 @@ using ::absl_testing::StatusIs;
 using ::mlir::MLIRContext;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
+using ::testing::IsEmpty;
 
 MATCHER_P(MatchString, expected, "") {
   const absl::string_view expected_string = expected;
@@ -1741,6 +1742,49 @@ TEST_F(TilingSpaceTest,
               StatusIs(absl::StatusCode::kInvalidArgument));
   EXPECT_TRUE(tiling_space->IsSatisfiedBy({1, 4}));
   EXPECT_OK(tiling_space->AssignTileSizes({1, 4}));
+}
+
+TEST_F(TilingSpaceConstraintsTest,
+       GetValidTilingsPrunesSingleDimAndDefersMultiDim) {
+  AddReduceDimDivisibilityConstraints();
+  SymbolicExpr v0 = CreateDimExpr(0, &mlir_context_);
+  SymbolicExpr v1 = CreateDimExpr(reduce_dim_id_.value(), &mlir_context_);
+  tiling_space_->AddConstraint(ConstraintExpression({v0 * v1, Interval{1, 8}}));
+
+  EXPECT_THAT(tiling_space_->GetValidTilings(),
+              IsOkAndHolds(ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2),
+                                       ElementsAre(1, 4), ElementsAre(1, 8),
+                                       ElementsAre(2, 1), ElementsAre(2, 2),
+                                       ElementsAre(2, 4))));
+}
+
+TEST_F(TilingSpaceConstraintsTest,
+       GetValidTilingsReturnsEarlyWhenDimCandidatesPruned) {
+  SymbolicExpr v0 = CreateDimExpr(0, &mlir_context_);
+  tiling_space_->AddConstraint(ConstraintExpression({v0, Interval{100, 200}}));
+
+  llvm::SmallVector<TiledDimId> queried_dims;
+  EXPECT_THAT(tiling_space_->GetValidTilings(
+                  [&](const TilingSpace::DimensionInfo& dim) {
+                    queried_dims.push_back(dim.id);
+                    return GetPowerOf2TileSizesInRange(dim.dimension_size);
+                  }),
+              IsOkAndHolds(IsEmpty()));
+  EXPECT_THAT(queried_dims, ElementsAre(TiledDimId(0)));
+}
+
+TEST_F(TilingSpaceConstraintsTest,
+       GetValidTilingsReturnsEarlyWhenConstraintUnsatisfiable) {
+  tiling_space_->AddConstraint(ConstraintExpression::GetUnsatisfiable());
+
+  llvm::SmallVector<TiledDimId> queried_dims;
+  EXPECT_THAT(tiling_space_->GetValidTilings(
+                  [&](const TilingSpace::DimensionInfo& dim) {
+                    queried_dims.push_back(dim.id);
+                    return GetPowerOf2TileSizesInRange(dim.dimension_size);
+                  }),
+              IsOkAndHolds(IsEmpty()));
+  EXPECT_THAT(queried_dims, IsEmpty());
 }
 }  // namespace
 }  // namespace xla::gpu

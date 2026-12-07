@@ -102,6 +102,15 @@ class ConstraintExpression {
   // provided `dim_values` is sufficient to verify the constraints.
   bool IsSatisfiedBy(absl::Span<const int64_t> dim_values) const;
 
+  // Returns a necessary condition containing only atomic constraints whose
+  // variables are a subset of `{var_id}`. All other constraints are dropped,
+  // over-approximating the original expression.
+  // Resulting expression contains a single variable `0`, allowing direct
+  // evaluation with `IsSatisfiedBy({value})`.
+  // Useful when we want to know if the original expression cannot be possibly
+  // satisfied with a given value of `var_id`.
+  ConstraintExpression ExtractNecessaryConstraintsForVar(int64_t var_id) const;
+
   // Prints unsatisfied constraints which are not satisfied by the provided
   // `dim_values`.
   void PrintUnsatisfiedConstraints(absl::Span<const int64_t> dim_values,

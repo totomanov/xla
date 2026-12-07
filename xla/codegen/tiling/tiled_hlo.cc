@@ -168,7 +168,10 @@ class OrderedTiledHloPtrSet {
 
     const int64_t index = user.tuple_index();
     if (pending.tiles[index].has_value()) {
-      if (*pending.tiles[index] != tile) {
+      // In symbolic mode, two paths to the same output may have different
+      // symbolic expressions that simplify to the same concrete tile. Defer
+      // the compatibility check until tile sizes are assigned.
+      if (!tile.tiling_space().IsSymbolic() && *pending.tiles[index] != tile) {
         return absl::UnimplementedError(
             absl::StrCat("Output ", index, " of ", operand_hlo->name(),
                          " is tiled with multiple incompatible tiles."));
