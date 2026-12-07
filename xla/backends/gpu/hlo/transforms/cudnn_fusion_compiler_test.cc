@@ -541,6 +541,83 @@ TEST_F(CudnnFusionCompilerConstTest, ReusesGraphsFromCache) {
             second_module->entry_computation()->ToString());
 }
 
+TEST_F(CudnnFusionCompilerConstTest,
+       PredToFloatConvertLowersToCmpNeqAndIdentity) {
+  constexpr absl::string_view kHlo = R"(
+  fusion1 {
+    p0 = f32[32,32] parameter(0)
+    p1 = pred[32,32] parameter(1)
+    c = f32[32,32] convert(p1)
+    ROOT d = f32[32,32] dot(p0, c),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  }
+
+  ENTRY e {
+    p0 = f32[32,32] parameter(0)
+    p1 = pred[32,32] parameter(1)
+    ROOT _ = f32[32,32] fusion(p0, p1), kind=kCustom, calls=fusion1,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(nlohmann::json graph,
+                       CompileAndGetCudnnGraph(stream_executor(), *hlo_module));
+  EXPECT_TRUE(ContainsPointwiseNode(graph, "CMP_NEQ"));
+  EXPECT_TRUE(ContainsPointwiseNode(graph, "IDENTITY"));
+}
+
+TEST_F(CudnnFusionCompilerConstTest,
+       FloatToPredConvertLowersToCmpNeqWithoutIdentity) {
+  constexpr absl::string_view kHlo = R"(
+  fusion1 {
+    p0 = f32[32,32] parameter(0)
+    p1 = f32[32,32] parameter(1)
+    d = f32[32,32] dot(p0, p1),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    ROOT c = pred[32,32] convert(d)
+  }
+
+  ENTRY e {
+    p0 = f32[32,32] parameter(0)
+    p1 = f32[32,32] parameter(1)
+    ROOT _ = pred[32,32] fusion(p0, p1), kind=kCustom, calls=fusion1,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(nlohmann::json graph,
+                       CompileAndGetCudnnGraph(stream_executor(), *hlo_module));
+  EXPECT_TRUE(ContainsPointwiseNode(graph, "CMP_NEQ"));
+  EXPECT_FALSE(ContainsPointwiseNode(graph, "IDENTITY"));
+}
+
+TEST_F(CudnnFusionCompilerConstTest, Fp8ToPredConvertReturnsUnimplemented) {
+  constexpr absl::string_view kHlo = R"(
+  fusion1 {
+    p0 = f32[32,32] parameter(0)
+    p1 = f8e4m3fn[32,32] parameter(1)
+    p = pred[32,32] convert(p1)
+    c = f32[32,32] convert(p)
+    ROOT d = f32[32,32] dot(p0, c),
+      lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  }
+
+  ENTRY e {
+    p0 = f32[32,32] parameter(0)
+    p1 = f8e4m3fn[32,32] parameter(1)
+    ROOT _ = f32[32,32] fusion(p0, p1), kind=kCustom, calls=fusion1,
+      backend_config={"fusion_backend_config": {"kind": "__cudnn$fusion"}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  auto* fusion = Cast<HloFusionInstruction>(
+      hlo_module->entry_computation()->root_instruction());
+  EXPECT_THAT(CuDnnFusionCompiler::GetAvailablePlanCount(
+                  stream_executor()->AsDnn(),
+                  stream_executor()->GetDeviceDescription(), *fusion),
+              StatusIs(absl::StatusCode::kUnimplemented));
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla
