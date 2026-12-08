@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_set.h"
@@ -403,6 +404,35 @@ bool IsStandardAssociativeScan(const HloInstruction* instruction) {
   }
 
   return true;
+}
+
+std::optional<HloOpcode> MatchCommutativeBinaryScanCombiner(
+    const HloComputation& to_apply) {
+  const HloInstruction* root = to_apply.root_instruction();
+  if (to_apply.num_parameters() != 2 || root->opcode() != HloOpcode::kTuple ||
+      root->operand_count() != 2 || root->operand(0) != root->operand(1)) {
+    return std::nullopt;
+  }
+  const HloInstruction* combiner = root->operand(0);
+  const HloInstruction* p0 = to_apply.parameter_instruction(0);
+  const HloInstruction* p1 = to_apply.parameter_instruction(1);
+  if (combiner->operand_count() != 2 ||
+      !((combiner->operand(0) == p0 && combiner->operand(1) == p1) ||
+        (combiner->operand(0) == p1 && combiner->operand(1) == p0))) {
+    return std::nullopt;
+  }
+  switch (combiner->opcode()) {
+    case HloOpcode::kAdd:
+    case HloOpcode::kMultiply:
+    case HloOpcode::kMinimum:
+    case HloOpcode::kMaximum:
+    case HloOpcode::kAnd:
+    case HloOpcode::kOr:
+    case HloOpcode::kXor:
+      return combiner->opcode();
+    default:
+      return std::nullopt;
+  }
 }
 
 bool IsScaledConvolution(const HloInstruction& instruction) {

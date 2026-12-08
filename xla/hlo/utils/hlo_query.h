@@ -17,6 +17,7 @@ limitations under the License.
 #define XLA_HLO_UTILS_HLO_QUERY_H_
 
 #include <cstdint>
+#include <optional>
 #include <utility>
 
 #include "absl/container/flat_hash_set.h"
@@ -228,6 +229,13 @@ bool IsChangeTilingCopyFusion(const HloInstruction* instr);
 // scan may be reverse and its final carry may be used; callers that cannot
 // lower those forms must filter them out themselves.
 bool IsStandardAssociativeScan(const HloInstruction* instruction);
+
+// Matches an inclusive scan body `(p0, p1) -> tuple(op, op)` where `op` is a
+// commutative binary op (`add`, `multiply`, `minimum`, `maximum`, `and`, `or`,
+// `xor`) directly combining `parameter(0)` and `parameter(1)` in either order.
+// Returns `op`'s opcode, or `std::nullopt` otherwise.
+std::optional<HloOpcode> MatchCommutativeBinaryScanCombiner(
+    const HloComputation& to_apply);
 
 // Returns whether the instruction is a convolution with block scaling on its
 // lhs or rhs.

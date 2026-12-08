@@ -19,6 +19,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "absl/strings/str_cat.h"
@@ -376,6 +377,88 @@ TEST_F(HloQueryTest, IsScaledAndIsSparseConvolution) {
   EXPECT_FALSE(hlo_query::IsSparseConvolution(get("lhs_scaled")));
   EXPECT_TRUE(hlo_query::IsSparseConvolution(get("sparse")));
   EXPECT_FALSE(hlo_query::IsSparseConvolution(get("tuple")));
+}
+
+TEST_F(HloQueryTest, MatchCommutativeBinaryScanCombiner) {
+  constexpr absl::string_view kHloString = R"(
+  HloModule test
+
+  add_op {
+    p0 = s32[] parameter(0)
+    p1 = s32[] parameter(1)
+    r = s32[] add(p0, p1)
+    ROOT t = (s32[], s32[]) tuple(r, r)
+  }
+
+  min_swapped {
+    p0 = s32[] parameter(0)
+    p1 = s32[] parameter(1)
+    r = s32[] minimum(p1, p0)
+    ROOT t = (s32[], s32[]) tuple(r, r)
+  }
+
+  sub_non_commutative {
+    p0 = s32[] parameter(0)
+    p1 = s32[] parameter(1)
+    r = s32[] subtract(p0, p1)
+    ROOT t = (s32[], s32[]) tuple(r, r)
+  }
+
+  compound_add {
+    p0 = s32[] parameter(0)
+    p1 = s32[] parameter(1)
+    one = s32[] constant(1)
+    sum0 = s32[] add(p0, p1)
+    sum1 = s32[] add(sum0, one)
+    ROOT t = (s32[], s32[]) tuple(sum1, sum1)
+  }
+
+  dup_param {
+    p0 = s32[] parameter(0)
+    p1 = s32[] parameter(1)
+    r = s32[] add(p0, p0)
+    ROOT t = (s32[], s32[]) tuple(r, r)
+  }
+
+  different_outputs {
+    p0 = s32[] parameter(0)
+    p1 = s32[] parameter(1)
+    r = s32[] add(p0, p1)
+    ROOT t = (s32[], s32[]) tuple(p0, r)
+  }
+
+  ENTRY entry {
+    p0 = s32[4] parameter(0)
+    z = s32[] constant(0)
+    scan0 = (s32[4], s32[]) scan(p0, z), dimensions={0}, num_carries=1,
+      to_apply=add_op, is_associative=true
+    scan1 = (s32[4], s32[]) scan(p0, z), dimensions={0}, num_carries=1,
+      to_apply=min_swapped, is_associative=true
+    scan2 = (s32[4], s32[]) scan(p0, z), dimensions={0}, num_carries=1,
+      to_apply=sub_non_commutative, is_associative=true
+    scan3 = (s32[4], s32[]) scan(p0, z), dimensions={0}, num_carries=1,
+      to_apply=compound_add, is_associative=true
+    scan4 = (s32[4], s32[]) scan(p0, z), dimensions={0}, num_carries=1,
+      to_apply=dup_param, is_associative=true
+    scan5 = (s32[4], s32[]) scan(p0, z), dimensions={0}, num_carries=1,
+      to_apply=different_outputs, is_associative=true
+    ROOT out = ((s32[4], s32[]), (s32[4], s32[]), (s32[4], s32[]),
+                (s32[4], s32[]), (s32[4], s32[]), (s32[4], s32[]))
+      tuple(scan0, scan1, scan2, scan3, scan4, scan5)
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloString));
+  auto match_comp = [&](absl::string_view name) -> std::optional<HloOpcode> {
+    return hlo_query::MatchCommutativeBinaryScanCombiner(
+        *module->GetComputationWithName(name));
+  };
+
+  EXPECT_EQ(match_comp("add_op"), HloOpcode::kAdd);
+  EXPECT_EQ(match_comp("min_swapped"), HloOpcode::kMinimum);
+  EXPECT_EQ(match_comp("sub_non_commutative"), std::nullopt);
+  EXPECT_EQ(match_comp("compound_add"), std::nullopt);
+  EXPECT_EQ(match_comp("dup_param"), std::nullopt);
+  EXPECT_EQ(match_comp("different_outputs"), std::nullopt);
 }
 
 }  // namespace

@@ -400,5 +400,91 @@ ENTRY entry {
       1);
 }
 
+TEST_F(ScanRewriterTest, SwappedParameterOrderAdd) {
+  const char* hlo_text = R"(
+HloModule module
+
+add {
+  p0 = f32[] parameter(0)
+  p1 = f32[] parameter(1)
+  add = f32[] add(p1, p0)
+  ROOT tuple = (f32[], f32[]) tuple(add, add)
+}
+
+ENTRY entry {
+  p0 = f32[100] parameter(0)
+  p1 = f32[] constant(0.0)
+  scan = (f32[100], f32[]) scan(p0, p1),
+    dimensions={0}, num_carries=1, is_associative=true, to_apply=add
+  ROOT root = f32[100] get-tuple-element(scan), index=0
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_text));
+
+  ScanRewriter pass;
+  EXPECT_THAT(pass.Run(module.get()), ::absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      ::xla::GmockMatch(m::GetTupleElement(m::CustomCall(m::Parameter(0)), 0)));
+}
+
+TEST_F(ScanRewriterTest, SkipCompoundAddCombiner) {
+  const char* hlo_text = R"(
+HloModule module
+
+shifted_add {
+  p0 = s32[] parameter(0)
+  p1 = s32[] parameter(1)
+  one = s32[] constant(1)
+  sum0 = s32[] add(p0, p1)
+  sum1 = s32[] add(sum0, one)
+  ROOT tuple = (s32[], s32[]) tuple(sum1, sum1)
+}
+
+ENTRY entry {
+  p0 = s32[100] parameter(0)
+  p1 = s32[] constant(0)
+  scan = (s32[100], s32[]) scan(p0, p1),
+    dimensions={0}, num_carries=1, is_associative=true, to_apply=shifted_add
+  ROOT root = s32[100] get-tuple-element(scan), index=0
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_text));
+
+  ScanRewriter pass;
+  EXPECT_THAT(pass.Run(module.get()), ::absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              ::xla::GmockMatch(
+                  m::GetTupleElement(m::Op().WithOpcode(HloOpcode::kScan), 0)));
+}
+
+TEST_F(ScanRewriterTest, SkipDuplicateParamAddCombiner) {
+  const char* hlo_text = R"(
+HloModule module
+
+dup_add {
+  p0 = s32[] parameter(0)
+  p1 = s32[] parameter(1)
+  doubled = s32[] add(p0, p0)
+  ROOT tuple = (s32[], s32[]) tuple(doubled, doubled)
+}
+
+ENTRY entry {
+  p0 = s32[100] parameter(0)
+  p1 = s32[] constant(0)
+  scan = (s32[100], s32[]) scan(p0, p1),
+    dimensions={0}, num_carries=1, is_associative=true, to_apply=dup_add
+  ROOT root = s32[100] get-tuple-element(scan), index=0
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_text));
+
+  ScanRewriter pass;
+  EXPECT_THAT(pass.Run(module.get()), ::absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              ::xla::GmockMatch(
+                  m::GetTupleElement(m::Op().WithOpcode(HloOpcode::kScan), 0)));
+}
+
 }  // namespace
 }  // namespace xla::gpu

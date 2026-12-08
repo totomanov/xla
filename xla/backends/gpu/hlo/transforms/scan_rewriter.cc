@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/scan_rewriter.h"
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "absl/algorithm/container.h"
@@ -60,13 +61,9 @@ absl::StatusOr<bool> ScanRewriter::RunOnComputation(
       init = init->operand(0);
     }
     const bool init_is_zero = init->IsConstant() && init->literal().IsAll(0);
-    // Check that the applied op is an inclusive add.
-    const HloInstruction* root = scan->to_apply()->root_instruction();
-    if (root->opcode() != HloOpcode::kTuple || root->operand_count() != 2 ||
-        root->operand(0) != root->operand(1)) {
-      continue;
-    }
-    auto binary_op = root->operand(0)->opcode();
+    // Check that the applied op is an inclusive add of the input and carry.
+    std::optional<HloOpcode> binary_op =
+        hlo_query::MatchCommutativeBinaryScanCombiner(*scan->to_apply());
     if (binary_op != HloOpcode::kAdd) {
       continue;
     }
@@ -132,7 +129,7 @@ absl::StatusOr<bool> ScanRewriter::RunOnComputation(
             {shape}));
 
     CubScanOptions::Kind kind = [&]() {
-      switch (binary_op) {
+      switch (*binary_op) {
         case HloOpcode::kAdd:
           return CubScanOptions::SUM;
         default:
