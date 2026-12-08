@@ -746,16 +746,11 @@ absl::StatusOr<Tiles> PropagateTileToInputForGatherOp(
       continue;
     }
     DimTile batch_tile = output_tile.dim_tiles()[out_dim];
-    if (!tiling_space.IsSymbolic()) {
-      batch_tile.Simplify(tiling_space, output_tile.constraints());
-      if (!IsConstantValue(batch_tile.size, 1)) {
-        return absl::UnimplementedError(absl::StrCat(
-            "Gather batch dimension ", out_dim,
-            " must have tile size 1, got size=", batch_tile.size.ToString()));
-      }
-      batch_tile.stride = CreateSymbolicConstant(1, ctx);
-    } else if (IsConstantValue(batch_tile.size, 1)) {
-      batch_tile.stride = CreateSymbolicConstant(1, ctx);
+    batch_tile.Simplify(tiling_space, output_tile.constraints());
+    if (!tiling_space.IsSymbolic() && !IsConstantValue(batch_tile.size, 1)) {
+      return absl::UnimplementedError(absl::StrCat(
+          "Gather batch dimension ", out_dim,
+          " must have tile size 1, got size=", batch_tile.size.ToString()));
     }
     batch_dim_tiles.push_back(std::move(batch_tile));
   }
@@ -2038,6 +2033,45 @@ absl::StatusOr<Tiles> PropagateTileToOutputForBitcastOp(
   return Tiles{std::move(output_tile)};
 }
 
+// Enforces the contiguity invariant `size == 1 || stride == 1` on `dim_tile`
+// (strides are positive by invariant). In symbolic mode, records the
+// corresponding tile-size constraint in `tiling_space` when both `size` and
+// `stride` are expressible in terms of tile-size variables. In concrete mode,
+// simplifies a copy of `dim_tile` (canonicalizing any stride to 1 when
+// `size == 1`), verifies that the resulting stride is 1, and writes back the
+// canonicalized stride to `dim_tile`.
+absl::Status ConstrainOrCanonicalizeUnitStride(
+    TilingSpace& tiling_space, DimTile& dim_tile,
+    ArrayRef<std::pair<SymbolicExpr, Interval>> constraints,
+    const HloInstruction& hlo, absl::string_view dim_name) {
+  if (tiling_space.IsSymbolic()) {
+    std::optional<SymbolicExpr> remapped_stride =
+        ConvertTileExprToTileSizeExpr(dim_tile.stride, tiling_space);
+    if (!remapped_stride.has_value() || IsConstantValue(*remapped_stride, 1)) {
+      return absl::OkStatus();
+    }
+    std::optional<SymbolicExpr> remapped_size =
+        ConvertTileExprToTileSizeExpr(dim_tile.size, tiling_space);
+    if (!remapped_size.has_value() || IsConstantValue(*remapped_size, 1)) {
+      return absl::OkStatus();
+    }
+    ConstraintExpression constraint =
+        ConstraintExpression({*remapped_size, Interval{1, 1}}) ||
+        ConstraintExpression({*remapped_stride, Interval{1, 1}});
+    constraint.Simplify();
+    tiling_space.AddConstraint(constraint);
+    return absl::OkStatus();
+  }
+  DimTile simplified = dim_tile;
+  simplified.Simplify(tiling_space, constraints);
+  if (!IsConstantValue(simplified.stride, 1)) {
+    return absl::UnimplementedError(absl::StrCat(
+        "Non-unit stride on the ", dim_name, " dimension of ", hlo.ToString()));
+  }
+  dim_tile.stride = simplified.stride;
+  return absl::OkStatus();
+}
+
 // Calculates the required input tile for a ReduceScatter operation.
 //
 // In a ReduceScatter, the input tensor is divided into "shards" along the
@@ -2065,7 +2099,7 @@ absl::StatusOr<Tiles> PropagateTileToOutputForBitcastOp(
 // `output_index`; the scatter dimension and replica count are shared by all
 // operands, so the same mapping applies to each of them independently.
 absl::StatusOr<Tiles> PropagateTileToInputForReduceScatterOp(
-    const TilingSpace& tiling_space,
+    TilingSpace& tiling_space,
     const HloReduceScatterInstruction& reduce_scatter, const Tile& output_tile,
     int64_t output_index) {
   if (output_index < 0 || output_index >= reduce_scatter.operand_count()) {
@@ -2081,16 +2115,11 @@ absl::StatusOr<Tiles> PropagateTileToInputForReduceScatterOp(
 
   SmallVector<DimTile> dim_tiles(output_tile.dim_tiles());
   DimTile& scatter_tile = dim_tiles[scatter_dim];
-  // Skip the non-unit stride check during symbolic propagation; upstream ops
-  // such as reduce-window and gather emit stride 1 directly when the concrete
-  // tile size is 1.
-  if (!tiling_space.IsSymbolic() && !IsConstantValue(scatter_tile.stride, 1)) {
-    return absl::UnimplementedError(
-        absl::StrCat("Non-unit stride on the scatter dimension of ",
-                     reduce_scatter.ToString()));
-  }
+  ABSL_RETURN_IF_ERROR(ConstrainOrCanonicalizeUnitStride(
+      tiling_space, scatter_tile, output_tile.constraints(), reduce_scatter,
+      "scatter"));
   if (num_replicas <= 1) {
-    return Tiles{output_tile};
+    return Tiles{output_tile.CloneWithNewDims(std::move(dim_tiles))};
   }
   const int64_t total_result_dims =
       GetResultDimensionOffset(reduce_scatter, reduce_scatter.operand_count());
@@ -2220,7 +2249,7 @@ absl::StatusOr<Tiles> PropagateTileToInputForAllGatherOp(
 }
 
 absl::StatusOr<Tiles> PropagateTileToInputForAllToAllOp(
-    const TilingSpace& tiling_space, const HloInstruction& hlo,
+    TilingSpace& tiling_space, const HloInstruction& hlo,
     const Tile& output_tile, int64_t output_index) {
   const auto& all_to_all = *Cast<HloAllToAllInstruction>(&hlo);
   if (!all_to_all.split_dimension().has_value()) {
@@ -2241,17 +2270,13 @@ absl::StatusOr<Tiles> PropagateTileToInputForAllToAllOp(
           : all_to_all.device_list()->replica_groups()[0].replica_ids_size();
   int64_t shard_size = input_shape.dimensions(split_dim) / num_replicas;
 
-  const DimTile& output_dim_tile = output_tile.dim_tiles()[split_dim];
-  // Skip the non-unit stride check during symbolic propagation; upstream ops
-  // such as reduce-window and gather emit stride 1 directly when the concrete
-  // tile size is 1.
+  DimTile split_dim_tile = output_tile.dim_tiles()[split_dim];
+  ABSL_RETURN_IF_ERROR(ConstrainOrCanonicalizeUnitStride(
+      tiling_space, split_dim_tile, output_tile.constraints(), all_to_all,
+      "split"));
   if (!tiling_space.IsSymbolic()) {
-    DimTile simplified_dim_tile = output_dim_tile;
-    simplified_dim_tile.Simplify(tiling_space);
-    if (!IsConstantValue(simplified_dim_tile.stride, 1)) {
-      return absl::UnimplementedError(absl::StrCat(
-          "Non-unit stride on the split dimension of ", all_to_all.ToString()));
-    }
+    DimTile simplified_dim_tile = split_dim_tile;
+    simplified_dim_tile.Simplify(tiling_space, output_tile.constraints());
     if (simplified_dim_tile.size.GetType() != SymbolicExprType::kConstant ||
         simplified_dim_tile.size.GetValue() <= 0 ||
         shard_size % simplified_dim_tile.size.GetValue() != 0 ||
@@ -2267,10 +2292,9 @@ absl::StatusOr<Tiles> PropagateTileToInputForAllToAllOp(
     }
   }
 
-  SymbolicExpr replica_id =
-      (output_dim_tile.offset / shard_size).Canonicalize();
+  SymbolicExpr replica_id = (split_dim_tile.offset / shard_size).Canonicalize();
   SymbolicExpr input_offset =
-      (output_dim_tile.offset % shard_size).Canonicalize();
+      (split_dim_tile.offset % shard_size).Canonicalize();
 
   llvm::SmallVector<DimTile> input_dim_tiles;
   input_dim_tiles.reserve(output_tile.num_dim_tiles());
@@ -2278,7 +2302,7 @@ absl::StatusOr<Tiles> PropagateTileToInputForAllToAllOp(
   for (int64_t i = 0; i < output_tile.num_dim_tiles(); ++i) {
     if (i == split_dim) {
       input_dim_tiles.push_back(DimTile{
-          input_offset, output_dim_tile.size, output_dim_tile.stride,
+          input_offset, split_dim_tile.size, split_dim_tile.stride,
           CreateSymbolicConstant(shard_size, output_tile.mlir_context())});
     } else {
       input_dim_tiles.push_back(output_tile.dim_tiles()[i]);

@@ -2032,7 +2032,7 @@ TEST_F(TiledHloTest,
   EXPECT_THAT(
       tilings.accepted,
       ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2), ElementsAre(1, 4)));
-  EXPECT_THAT(tilings.candidates, IsSupersetOf(tilings.accepted));
+  EXPECT_EQ(tilings.candidates, tilings.accepted);
 }
 
 TEST_F(TiledHloTest,
@@ -2061,7 +2061,7 @@ TEST_F(TiledHloTest,
   EXPECT_THAT(
       tilings.accepted,
       ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2), ElementsAre(1, 4)));
-  EXPECT_THAT(tilings.candidates, IsSupersetOf(tilings.accepted));
+  EXPECT_EQ(tilings.candidates, tilings.accepted);
 }
 
 TEST_F(
@@ -2089,7 +2089,7 @@ TEST_F(
   EXPECT_THAT(
       tilings.accepted,
       ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2), ElementsAre(1, 4)));
-  EXPECT_THAT(tilings.candidates, IsSupersetOf(tilings.accepted));
+  EXPECT_EQ(tilings.candidates, tilings.accepted);
 }
 
 TEST_F(TiledHloTest,

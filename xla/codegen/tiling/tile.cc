@@ -325,6 +325,16 @@ void SimplifyDimTiles(
       dim_tile.size = result.expressions[idx++];
       dim_tile.stride = result.expressions[idx++];
       dim_tile.upper_bound = result.expressions[idx++];
+      if (dim_tile.stride.GetType() == SymbolicExprType::kConstant) {
+        CHECK_GT(dim_tile.stride.GetValue(), 0);
+      }
+      // A size-1 tile accesses only a single element, so any stride is
+      // equivalent to stride 1.
+      if (dim_tile.size.GetType() == SymbolicExprType::kConstant &&
+          dim_tile.size.GetValue() == 1) {
+        dim_tile.stride =
+            CreateSymbolicConstant(1, dim_tile.stride.GetContext());
+      }
     }
   }
 }
