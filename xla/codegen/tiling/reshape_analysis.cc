@@ -16,16 +16,26 @@ limitations under the License.
 #include "xla/codegen/tiling/reshape_analysis.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/log/check.h"
+#include "absl/log/log.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
+#include "mlir/IR/MLIRContext.h"
+#include "xla/codegen/tiling/constraint_expression.h"
+#include "xla/codegen/tiling/tile.h"
+#include "xla/codegen/tiling/tiling_space.h"
+#include "xla/hlo/analysis/interval.h"
+#include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/analysis/symbolic_map.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 
@@ -62,6 +72,19 @@ absl::string_view ReshapeCategoryToString(MinimalReshapeCategory category) {
     case MinimalReshapeCategory::kGeneric:
       return "kGeneric";
   }
+}
+
+std::optional<int64_t> TryGetConstantValue(const SymbolicExpr& expr) {
+  auto canonical = expr.Canonicalize();
+  if (canonical.GetType() == SymbolicExprType::kConstant) {
+    return canonical.GetValue();
+  }
+  return std::nullopt;
+}
+
+bool IsConstantValue(const SymbolicExpr& expr, int64_t value) {
+  auto val = TryGetConstantValue(expr);
+  return val.has_value() && *val == value;
 }
 
 }  // namespace
@@ -171,6 +194,170 @@ llvm::SmallVector<int64_t> PositionsOfNonTrivialDims(
   }
 
   return positions;
+}
+
+void AddCollapseReshapeConstraint(TilingSpace& tiling_space,
+                                  absl::Span<const int64_t> source_dims,
+                                  absl::Span<const DimTile> source_tiles) {
+  const int n = static_cast<int>(source_tiles.size());
+  CHECK_EQ(source_dims.size(), n);
+  if (n < 2) {
+    return;
+  }
+
+  mlir::MLIRContext* ctx = tiling_space.mlir_context();
+  const int64_t num_dims = tiling_space.num_dimensions();
+  SmallVector<SymbolicExpr, 4> tile_sizes;
+  tile_sizes.reserve(n);
+  for (int k = 0; k < n; ++k) {
+    SymbolicExpr canonical_size = source_tiles[k].size.Canonicalize();
+    if (canonical_size.GetType() == SymbolicExprType::kConstant &&
+        canonical_size.GetValue() == 1) {
+      tile_sizes.push_back(canonical_size);
+      continue;
+    }
+    if (canonical_size.GetType() == SymbolicExprType::kVariable) {
+      int64_t var_id = canonical_size.GetValue();
+      if (var_id >= num_dims && var_id < 2 * num_dims) {
+        tile_sizes.push_back(CreateSymbolicVariable(var_id - num_dims, ctx));
+        continue;
+      }
+    }
+    VLOG(2) << "Skipping symbolic collapse reshape constraint: tile size "
+            << source_tiles[k].size.ToString()
+            << " is not a single tile-size variable or constant 1.";
+    return;
+  }
+
+  // Only emit constraints when all outer strides are constant 1. Non-unit outer
+  // strides are rare and may normalize to 1 in concrete mode when a tile size
+  // becomes 1 (e.g. from reduce-window or gather), so defer them to concrete
+  // verification.
+  for (int k = 0; k < n - 1; ++k) {
+    if (!IsConstantValue(source_tiles[k].stride, 1)) {
+      VLOG(2) << "Skipping symbolic collapse reshape constraint: outer dim "
+              << k << " has non-unit stride "
+              << source_tiles[k].stride.ToString();
+      return;
+    }
+  }
+
+  std::optional<int64_t> inner_stride =
+      TryGetConstantValue(source_tiles[n - 1].stride);
+  if (!inner_stride.has_value() || *inner_stride <= 0) {
+    VLOG(2) << "Skipping symbolic collapse reshape constraint: inner stride "
+            << source_tiles[n - 1].stride.ToString()
+            << " is not a positive constant.";
+    return;
+  }
+
+  SmallVector<ConstraintExpression, 4> is_full;
+  is_full.reserve(n);
+  for (int m = 0; m < n; ++m) {
+    ConstraintExpression full(
+        {tile_sizes[m], Interval{source_dims[m], source_dims[m]}});
+    if (m == n - 1 && *inner_stride > 1 &&
+        source_dims[m] % *inner_stride == 0) {
+      int64_t strided_full = source_dims[m] / *inner_stride;
+      full = full || ConstraintExpression(
+                         {tile_sizes[m], Interval{strided_full, strided_full}});
+    }
+    is_full.push_back(std::move(full));
+  }
+
+  ConstraintExpression collapse_constraint =
+      ConstraintExpression::GetUnsatisfiable();
+  for (int p = 0; p < n; ++p) {
+    for (int q = p; q < n; ++q) {
+      ConstraintExpression conjunction =
+          ConstraintExpression::GetAlwaysSatisfied();
+      for (int m = 0; m < p; ++m) {
+        conjunction = conjunction &&
+                      ConstraintExpression({tile_sizes[m], Interval{1, 1}});
+      }
+      for (int m = p + 1; m <= q; ++m) {
+        conjunction = conjunction && is_full[m];
+      }
+      for (int m = q + 1; m < n; ++m) {
+        conjunction = conjunction &&
+                      ConstraintExpression({tile_sizes[m], Interval{1, 1}});
+      }
+      collapse_constraint = collapse_constraint || conjunction;
+    }
+  }
+  tiling_space.AddConstraint(collapse_constraint);
+}
+
+void AddExpandReshapeConstraint(
+    TilingSpace& tiling_space, int64_t source_dim_size,
+    const DimTile& source_dt,
+    absl::Span<const std::pair<SymbolicExpr, Interval>> source_constraints,
+    absl::Span<const int64_t> target_dims) {
+  const int n = static_cast<int>(target_dims.size());
+  if (n < 2 || !IsConstantValue(source_dt.stride, 1)) {
+    return;
+  }
+
+  mlir::MLIRContext* ctx = tiling_space.mlir_context();
+  const int64_t num_dims = tiling_space.num_dimensions();
+  SymbolicExpr canonical_size = source_dt.size.Canonicalize();
+  if (canonical_size.GetType() != SymbolicExprType::kVariable) {
+    return;
+  }
+  int64_t var_id = canonical_size.GetValue();
+  if (var_id < num_dims || var_id >= 2 * num_dims) {
+    return;
+  }
+  int64_t dim_id = var_id - num_dims;
+
+  SymbolicExpr expected_offset =
+      (CreateDimExpr(dim_id, ctx) * canonical_size).Canonicalize();
+  if (source_dt.offset.Canonicalize() != expected_offset) {
+    return;
+  }
+
+  const TilingSpace::DimensionInfo dim_info = tiling_space.dimensions()[dim_id];
+  if (dim_info.peer_dim.has_value() ||
+      dim_info.dimension_size < source_dim_size) {
+    return;
+  }
+
+  for (const auto& [expr, interval] : source_constraints) {
+    if (!expr.IsFunctionOfVariable(dim_id)) {
+      continue;
+    }
+    if (expr.Canonicalize() != expected_offset || interval.lower > 0 ||
+        interval.upper < source_dim_size - 1) {
+      return;
+    }
+  }
+
+  SmallVector<int64_t, 4> flat_strides(n, 1);
+  for (int i = n - 2; i >= 0; --i) {
+    flat_strides[i] = flat_strides[i + 1] * target_dims[i + 1];
+  }
+
+  SymbolicExpr tile_size_var = CreateSymbolicVariable(dim_id, ctx);
+  ConstraintExpression expand_constraint =
+      ConstraintExpression::GetUnsatisfiable();
+  for (int k = 0; k < n; ++k) {
+    ConstraintExpression conjunction =
+        ConstraintExpression::GetAlwaysSatisfied();
+    if (flat_strides[k] > 1) {
+      conjunction =
+          conjunction && ConstraintExpression(
+                             {tile_size_var % flat_strides[k], Interval{0, 0}});
+    }
+    if (k > 0) {
+      conjunction =
+          conjunction &&
+          ConstraintExpression(
+              {CreateSymbolicConstant(flat_strides[k - 1], ctx) % tile_size_var,
+               Interval{0, 0}});
+    }
+    expand_constraint = expand_constraint || conjunction;
+  }
+  tiling_space.AddConstraint(expand_constraint);
 }
 
 }  // namespace xla::gpu

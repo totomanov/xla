@@ -1782,16 +1782,16 @@ absl::Status VerifyReshapeContiguity(absl::Span<const int64_t> source_dims,
 }
 
 absl::Status PropagateTileThroughMinimalReshape(
-    mlir::MLIRContext* mlir_context, const MinimalReshape& minimal_reshape,
-    const Shape& source_shape, const Shape& target_shape,
-    const Tile& source_tile, llvm::SmallVector<DimTile>& target_dim_tiles) {
+    TilingSpace& tiling_space, mlir::MLIRContext* mlir_context,
+    const MinimalReshape& minimal_reshape, const Shape& source_shape,
+    const Shape& target_shape, const Tile& source_tile,
+    llvm::SmallVector<DimTile>& target_dim_tiles) {
   const DimensionRange& source_range = minimal_reshape.input_dim_ids;
   const DimensionRange& target_range = minimal_reshape.output_dim_ids;
   auto source_info =
       GetNonTrivialDimInfo(source_shape, source_range, source_tile.dim_tiles());
   auto target_info = GetNonTrivialDimInfo(target_shape, target_range,
                                           absl::MakeSpan(target_dim_tiles));
-  const TilingSpace& tiling_space = source_tile.tiling_space();
 
   switch (minimal_reshape.category) {
     // 1-to-1 mapping of the "significant" dimensions (size > 1).
@@ -1840,8 +1840,8 @@ absl::Status PropagateTileThroughMinimalReshape(
           1;
 
       if (tiling_space.IsSymbolic()) {
-        VLOG(2) << "Skipping reshape contiguity check as tile sizes are not "
-                   "assigned yet.";
+        AddCollapseReshapeConstraint(tiling_space, source_info.dims,
+                                     source_info.tiles);
         return absl::OkStatus();
       }
 
@@ -1892,8 +1892,8 @@ absl::Status PropagateTileThroughMinimalReshape(
       }
 
       if (tiling_space.IsSymbolic()) {
-        VLOG(2) << "Skipping reshape contiguity check as tile sizes are not "
-                   "assigned yet.";
+        AddExpandReshapeConstraint(tiling_space, source_info.dims[0], source_dt,
+                                   source_tile.constraints(), target_info.dims);
         return absl::OkStatus();
       }
 
@@ -1916,7 +1916,8 @@ absl::Status PropagateTileThroughMinimalReshape(
   }
 }
 
-absl::StatusOr<Tile> PropagateTileThroughReshape(const Tile& tile,
+absl::StatusOr<Tile> PropagateTileThroughReshape(TilingSpace& tiling_space,
+                                                 const Tile& tile,
                                                  const Shape& src,
                                                  const Shape& dst) {
   VLOG(2) << "PropagateTileThroughReshape:\n"
@@ -1948,14 +1949,13 @@ absl::StatusOr<Tile> PropagateTileThroughReshape(const Tile& tile,
   ABSL_RETURN_IF_ERROR(IsSupportedReshape(reshapes));
   SmallVector<DimTile> target_dim_tiles;
   target_dim_tiles.reserve(reshape_dims.size());
-  const TilingSpace& tiling_space = tile.tiling_space();
   mlir::MLIRContext* mlir_context = tiling_space.mlir_context();
   for (int64_t dim_size : reshape_dims) {
     target_dim_tiles.push_back(GetFullDimTile(dim_size, mlir_context));
   }
   for (const auto& minimal_reshape : reshapes) {
     ABSL_RETURN_IF_ERROR(PropagateTileThroughMinimalReshape(
-        mlir_context, minimal_reshape, src, reshape_shape, tile,
+        tiling_space, mlir_context, minimal_reshape, src, reshape_shape, tile,
         target_dim_tiles));
   }
   Tile reshape_tile(tiling_space, std::move(target_dim_tiles),
@@ -1965,26 +1965,29 @@ absl::StatusOr<Tile> PropagateTileThroughReshape(const Tile& tile,
 }
 
 absl::StatusOr<Tiles> PropagateTileToInputForReshapeOp(
-    const HloInstruction& hlo, const Tile& output_tile) {
+    TilingSpace& tiling_space, const HloInstruction& hlo,
+    const Tile& output_tile) {
   const Shape& input_shape = hlo.operand(0)->shape();
   const Shape& output_shape = hlo.shape();
-  ABSL_ASSIGN_OR_RETURN(
-      auto input_tile,
-      PropagateTileThroughReshape(output_tile, output_shape, input_shape));
+  ABSL_ASSIGN_OR_RETURN(auto input_tile,
+                        PropagateTileThroughReshape(tiling_space, output_tile,
+                                                    output_shape, input_shape));
   return Tiles{std::move(input_tile)};
 }
 
 absl::StatusOr<Tiles> PropagateTileToOutputForReshapeOp(
-    const HloInstruction& hlo, const Tile& input_tile) {
+    TilingSpace& tiling_space, const HloInstruction& hlo,
+    const Tile& input_tile) {
   const Shape& input_shape = hlo.operand(0)->shape();
   const Shape& output_shape = hlo.shape();
-  ABSL_ASSIGN_OR_RETURN(
-      auto output_tile,
-      PropagateTileThroughReshape(input_tile, input_shape, output_shape));
+  ABSL_ASSIGN_OR_RETURN(auto output_tile,
+                        PropagateTileThroughReshape(tiling_space, input_tile,
+                                                    input_shape, output_shape));
   return Tiles{std::move(output_tile)};
 }
 
-absl::StatusOr<Tile> PropagateTileForBitcastOp(const Tile& tile,
+absl::StatusOr<Tile> PropagateTileForBitcastOp(TilingSpace& tiling_space,
+                                               const Tile& tile,
                                                const Shape& src,
                                                const Shape& dst) {
   if (!ShapeUtil::IsDecomposableBitcast(src, dst)) {
@@ -2000,7 +2003,7 @@ absl::StatusOr<Tile> PropagateTileForBitcastOp(const Tile& tile,
   }
   // Bitcast is reshape.
   if (ShapeUtil::ReshapeIsBitcast(src, dst, /*ignore_element_type=*/true)) {
-    return PropagateTileThroughReshape(tile, src, dst);
+    return PropagateTileThroughReshape(tiling_space, tile, src, dst);
   }
   // Bitcast is transpose-reshape-transpose.
   auto maybe_trt = ShapeUtil::DecomposeBitcastToTrt(src, dst);
@@ -2012,29 +2015,31 @@ absl::StatusOr<Tile> PropagateTileForBitcastOp(const Tile& tile,
       tile, InversePermutation(trt.transpose1_dims));
   ABSL_ASSIGN_OR_RETURN(
       auto reshape_tile,
-      PropagateTileThroughReshape(transpose1_tile, trt.transpose1_shape,
-                                  trt.reshape_shape));
+      PropagateTileThroughReshape(tiling_space, transpose1_tile,
+                                  trt.transpose1_shape, trt.reshape_shape));
   return PropagateTileThroughTransposeOp(
       reshape_tile, InversePermutation(trt.transpose2_dims));
 }
 
 absl::StatusOr<Tiles> PropagateTileToInputForBitcastOp(
-    const HloInstruction& hlo, const Tile& output_tile) {
+    TilingSpace& tiling_space, const HloInstruction& hlo,
+    const Tile& output_tile) {
   const Shape& input_shape = hlo.operand(0)->shape();
   const Shape& output_shape = hlo.shape();
-  ABSL_ASSIGN_OR_RETURN(
-      auto input_tile,
-      PropagateTileForBitcastOp(output_tile, output_shape, input_shape));
+  ABSL_ASSIGN_OR_RETURN(auto input_tile,
+                        PropagateTileForBitcastOp(tiling_space, output_tile,
+                                                  output_shape, input_shape));
   return Tiles{std::move(input_tile)};
 }
 
 absl::StatusOr<Tiles> PropagateTileToOutputForBitcastOp(
-    const HloInstruction& hlo, const Tile& input_tile) {
+    TilingSpace& tiling_space, const HloInstruction& hlo,
+    const Tile& input_tile) {
   const Shape& input_shape = hlo.operand(0)->shape();
   const Shape& output_shape = hlo.shape();
-  ABSL_ASSIGN_OR_RETURN(
-      auto output_tile,
-      PropagateTileForBitcastOp(input_tile, input_shape, output_shape));
+  ABSL_ASSIGN_OR_RETURN(auto output_tile,
+                        PropagateTileForBitcastOp(tiling_space, input_tile,
+                                                  input_shape, output_shape));
   return Tiles{std::move(output_tile)};
 }
 
@@ -2330,7 +2335,7 @@ absl::StatusOr<Tiles> PropagateTileToInput(TilingSpace& tiling_space,
         output_index);
   }
   if (hlo.opcode() == HloOpcode::kBitcast) {
-    return PropagateTileToInputForBitcastOp(hlo, output_tile);
+    return PropagateTileToInputForBitcastOp(tiling_space, hlo, output_tile);
   }
   if (hlo.opcode() == HloOpcode::kBroadcast) {
     return PropagateTileToInputForBroadcastOp(
@@ -2378,7 +2383,7 @@ absl::StatusOr<Tiles> PropagateTileToInput(TilingSpace& tiling_space,
     return PropagateTileToInputForSliceOp(hlo, output_tile);
   }
   if (hlo.opcode() == HloOpcode::kReshape) {
-    return PropagateTileToInputForReshapeOp(hlo, output_tile);
+    return PropagateTileToInputForReshapeOp(tiling_space, hlo, output_tile);
   }
   if (hlo.opcode() == HloOpcode::kReverse) {
     return PropagateTileThroughReverseOp(*Cast<HloReverseInstruction>(&hlo),
@@ -2427,7 +2432,7 @@ absl::StatusOr<Tiles> PropagateTilesToInputs(
   return PropagateTileToInput(tiling_space, hlo, output_tiles[0], 0);
 }
 
-absl::StatusOr<Tiles> PropagateTileToOutput(const TilingSpace& tiling_space,
+absl::StatusOr<Tiles> PropagateTileToOutput(TilingSpace& tiling_space,
                                             const HloInstruction& hlo,
                                             const Tile& input_tile,
                                             int64_t input_index) {
@@ -2441,7 +2446,7 @@ absl::StatusOr<Tiles> PropagateTileToOutput(const TilingSpace& tiling_space,
     return PropagateTileToOutputForCwiseOp(hlo, input_tile, input_index);
   }
   if (hlo.opcode() == HloOpcode::kBitcast) {
-    return PropagateTileToOutputForBitcastOp(hlo, input_tile);
+    return PropagateTileToOutputForBitcastOp(tiling_space, hlo, input_tile);
   }
   if (hlo.opcode() == HloOpcode::kBroadcast) {
     return PropagateTileToOutputForBroadcastOp(
@@ -2464,7 +2469,7 @@ absl::StatusOr<Tiles> PropagateTileToOutput(const TilingSpace& tiling_space,
         *Cast<HloConcatenateInstruction>(&hlo), input_tile, input_index);
   }
   if (hlo.opcode() == HloOpcode::kReshape) {
-    return PropagateTileToOutputForReshapeOp(hlo, input_tile);
+    return PropagateTileToOutputForReshapeOp(tiling_space, hlo, input_tile);
   }
   if (hlo.opcode() == HloOpcode::kReverse) {
     return PropagateTileThroughReverseOp(*Cast<HloReverseInstruction>(&hlo),

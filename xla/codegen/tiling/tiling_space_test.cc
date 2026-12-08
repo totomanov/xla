@@ -54,8 +54,11 @@ namespace {
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::mlir::MLIRContext;
+using ::testing::Contains;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
+using ::testing::IsEmpty;
+using ::testing::Not;
 
 MATCHER_P(MatchString, expected, "") {
   const absl::string_view expected_string = expected;
@@ -1666,7 +1669,7 @@ TEST_F(TilingSpaceConstraintsTest, IsSatisfiedByRejectsNonPositiveTileSizes) {
 
 TEST_F(TilingSpaceConstraintsTest, IsSatisfiedByChecksAddedConstraints) {
   AddReduceDimDivisibilityConstraints();
-  ASSERT_FALSE(tiling_space_->constraint().IsAlwaysSatisfied());
+  ASSERT_FALSE(tiling_space_->constraints().empty());
 
   EXPECT_TRUE(tiling_space_->IsSatisfiedBy({2, 8}));
   EXPECT_FALSE(tiling_space_->IsSatisfiedBy({2, 12}));
@@ -1787,6 +1790,148 @@ TEST_F(TilingSpaceTest,
               StatusIs(absl::StatusCode::kInvalidArgument));
   EXPECT_TRUE(tiling_space->IsSatisfiedBy({1, 4}));
   EXPECT_OK(tiling_space->AssignTileSizes({1, 4}));
+}
+
+TEST_F(TilingSpaceConstraintsTest,
+       GetValidTilingsPrunesSingleDimAndDefersMultiDim) {
+  AddReduceDimDivisibilityConstraints();
+  SymbolicExpr v0 = CreateDimExpr(0, &mlir_context_);
+  SymbolicExpr v1 = CreateDimExpr(reduce_dim_id_.value(), &mlir_context_);
+  tiling_space_->AddConstraint(ConstraintExpression({v0 * v1, Interval{1, 8}}));
+
+  EXPECT_THAT(tiling_space_->GetValidTilings(),
+              IsOkAndHolds(ElementsAre(ElementsAre(1, 1), ElementsAre(1, 2),
+                                       ElementsAre(1, 4), ElementsAre(1, 8),
+                                       ElementsAre(2, 1), ElementsAre(2, 2),
+                                       ElementsAre(2, 4))));
+}
+
+TEST_F(TilingSpaceConstraintsTest,
+       GetValidTilingsReturnsEarlyWhenDimCandidatesPruned) {
+  SymbolicExpr v0 = CreateDimExpr(0, &mlir_context_);
+  tiling_space_->AddConstraint(ConstraintExpression({v0, Interval{100, 200}}));
+
+  llvm::SmallVector<TiledDimId> queried_dims;
+  EXPECT_THAT(tiling_space_->GetValidTilings(
+                  [&](const TilingSpace::DimensionInfo& dim) {
+                    queried_dims.push_back(dim.id);
+                    return GetPowerOf2TileSizesInRange(dim.dimension_size);
+                  }),
+              IsOkAndHolds(IsEmpty()));
+  EXPECT_THAT(queried_dims, ElementsAre(TiledDimId(0)));
+}
+
+TEST_F(TilingSpaceConstraintsTest,
+       GetValidTilingsReturnsEarlyWhenConstraintUnsatisfiable) {
+  tiling_space_->AddConstraint(ConstraintExpression::GetUnsatisfiable());
+
+  llvm::SmallVector<TiledDimId> queried_dims;
+  EXPECT_THAT(tiling_space_->GetValidTilings(
+                  [&](const TilingSpace::DimensionInfo& dim) {
+                    queried_dims.push_back(dim.id);
+                    return GetPowerOf2TileSizesInRange(dim.dimension_size);
+                  }),
+              IsOkAndHolds(IsEmpty()));
+  EXPECT_THAT(queried_dims, IsEmpty());
+}
+
+TEST_F(TilingSpaceConstraintsTest,
+       AddConstraintIgnoresAlwaysSatisfiedAndConstraintsAfterUnsatisfiable) {
+  tiling_space_->AddConstraint(ConstraintExpression::GetAlwaysSatisfied());
+  tiling_space_->AddConstraint(ConstraintExpression(
+      {CreateSymbolicConstant(1, &mlir_context_), Interval{1, 1}}));
+  EXPECT_THAT(tiling_space_->constraints(), IsEmpty());
+
+  tiling_space_->AddConstraint(ConstraintExpression::GetUnsatisfiable());
+  SymbolicExpr v0 = CreateDimExpr(0, &mlir_context_);
+  tiling_space_->AddConstraint(ConstraintExpression({v0, Interval{1, 2}}));
+  ASSERT_EQ(tiling_space_->constraints().size(), 1);
+  EXPECT_FALSE(tiling_space_->constraints()[0].is_satisfiable());
+}
+
+TEST_F(TilingSpaceConstraintsTest,
+       AddConstraintDeduplicatesPermutedMultiClauseDisjunction) {
+  SymbolicExpr v = CreateDimExpr(0, &mlir_context_);
+  SymbolicExpr c = CreateSymbolicConstant(1, &mlir_context_);
+  ConstraintExpression original =
+      ConstraintExpression({v + c, Interval{2, 2}}) ||
+      ConstraintExpression({v + c, Interval{3, 3}}) ||
+      ConstraintExpression({v + c, Interval{5, 5}});
+  ConstraintExpression permuted =
+      ConstraintExpression({v + c, Interval{5, 5}}) ||
+      ConstraintExpression({v + c, Interval{2, 2}}) ||
+      ConstraintExpression({v + c, Interval{3, 3}});
+
+  tiling_space_->AddConstraint(original);
+  tiling_space_->AddConstraint(permuted);
+  EXPECT_EQ(tiling_space_->constraints().size(), 1);
+}
+
+TEST_F(TilingSpaceConstraintsTest,
+       AddConstraintCollapsesToUnsatisfiableOnSingleClauseConflict) {
+  SymbolicExpr v0 = CreateDimExpr(0, &mlir_context_);
+  SymbolicExpr v1 = CreateDimExpr(1, &mlir_context_);
+  tiling_space_->AddConstraint(ConstraintExpression({v1, Interval{1, 1}}) ||
+                               ConstraintExpression({v1, Interval{4, 4}}));
+  tiling_space_->AddConstraint(ConstraintExpression({v0, Interval{1, 2}}));
+  tiling_space_->AddConstraint(ConstraintExpression({v0, Interval{4, 4}}));
+
+  ASSERT_EQ(tiling_space_->constraints().size(), 1);
+  EXPECT_FALSE(tiling_space_->constraints()[0].is_satisfiable());
+  EXPECT_FALSE(tiling_space_->IsSatisfiedBy({1, 2}));
+  EXPECT_THAT(tiling_space_->GetValidTilings(), IsOkAndHolds(IsEmpty()));
+}
+
+TEST_F(TilingSpaceTest,
+       FactorizedConstraintsAvoidExponentialDisjunctionBlowup) {
+  HloInstruction* root = ParseAndGetRoot(R"hlo(
+    HloModule m
+    ENTRY e {
+      p0 = f32[8,8,8,8] parameter(0)
+      ROOT exp = f32[8,8,8,8] exponential(p0)
+    }
+  )hlo");
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
+  ASSERT_OK_AND_ASSIGN(auto tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+
+  // Add 12 independent 3-clause disjunctions (3^12 = 531,441 if flattened via
+  // Cartesian product). Each disjunction constrains one of the 4 dimensions to
+  // {1, 2, 4} using distinct expressions so they are not deduplicated.
+  for (int i = 0; i < 12; ++i) {
+    SymbolicExpr v = CreateDimExpr(i % 4, &mlir_context_);
+    SymbolicExpr c = CreateSymbolicConstant(i + 1, &mlir_context_);
+    ConstraintExpression disjunction =
+        ConstraintExpression({v + c, Interval{1 + i + 1, 1 + i + 1}}) ||
+        ConstraintExpression({v + c, Interval{2 + i + 1, 2 + i + 1}}) ||
+        ConstraintExpression({v + c, Interval{4 + i + 1, 4 + i + 1}});
+    tiling_space->AddConstraint(disjunction);
+  }
+  // Also add single-clause constraints restricting dim 0 to <= 2 and dim 1
+  // to [2, 4], and verify that single-clause constraints are merged at index 0.
+  SymbolicExpr v0 = CreateDimExpr(0, &mlir_context_);
+  SymbolicExpr v1 = CreateDimExpr(1, &mlir_context_);
+  tiling_space->AddConstraint(ConstraintExpression({v0, Interval{1, 2}}));
+  tiling_space->AddConstraint(ConstraintExpression({v1, Interval{2, 4}}));
+
+  // 1 merged single-clause factor + 12 multi-clause factors (no blowup).
+  ASSERT_EQ(tiling_space->constraints().size(), 13);
+  EXPECT_EQ(tiling_space->constraints()[0].num_clauses(), 1);
+
+  EXPECT_TRUE(tiling_space->IsSatisfiedBy({1, 2, 1, 1}));
+  EXPECT_TRUE(tiling_space->IsSatisfiedBy({2, 4, 4, 2}));
+  EXPECT_FALSE(tiling_space->IsSatisfiedBy({4, 2, 1, 1}));
+  EXPECT_FALSE(tiling_space->IsSatisfiedBy({1, 1, 1, 1}));
+  EXPECT_FALSE(tiling_space->IsSatisfiedBy({2, 2, 3, 1}));
+  EXPECT_FALSE(tiling_space->IsSatisfiedBy({2, 4, 8, 2}));
+
+  // Per-dim pruning intersects all factors: dim 0 in {1, 2}, dim 1 in {2, 4},
+  // dims 2 and 3 in {1, 2, 4} (pruning 8) -> 2 * 2 * 3 * 3 = 36 valid tilings.
+  ASSERT_OK_AND_ASSIGN(auto valid_tilings, tiling_space->GetValidTilings());
+  EXPECT_EQ(valid_tilings.size(), 36);
+  EXPECT_THAT(valid_tilings, Contains(ElementsAre(2, 4, 4, 2)));
+  EXPECT_THAT(valid_tilings, Not(Contains(ElementsAre(4, 2, 1, 1))));
+  EXPECT_THAT(valid_tilings, Not(Contains(ElementsAre(2, 4, 8, 2))));
 }
 }  // namespace
 }  // namespace xla::gpu

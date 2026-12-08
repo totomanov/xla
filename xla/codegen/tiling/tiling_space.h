@@ -63,7 +63,7 @@ inline constexpr int64_t kMaxRowLocalScanDimSize = 128;
 // TilePropagation.
 class TilingSpace {
  public:
-  TilingSpace() : constraint_(ConstraintExpression::GetAlwaysSatisfied()) {}
+  TilingSpace() = default;
 
   // Disable copy constructor and assignment to prevent dangling pointers
   // inside hlo_to_dimension_.
@@ -211,11 +211,18 @@ class TilingSpace {
   // Variable IDs in `constraint` are 0-based tile-size variables matching
   // `DimensionInfo::id` (i.e. `0 .. num_dimensions() - 1`).
   void AddConstraint(const ConstraintExpression& constraint);
-  const ConstraintExpression& constraint() const { return constraint_; }
+
+  // Returns the conjunction of simplified, non-trivial tile-size constraint
+  // factors. An empty span means the tiling space is unconstrained (always
+  // satisfied). If the constraints are unsatisfiable, the span contains a
+  // single unsatisfiable `ConstraintExpression`.
+  absl::Span<const ConstraintExpression> constraints() const {
+    return constraints_;
+  }
 
   // Returns true if assigning `tile_sizes` (in the same order as
-  // `AssignTileSizes`, excluding `kReplica` dimensions) satisfies
-  // `constraint_`.
+  // `AssignTileSizes`, excluding `kReplica` dimensions) satisfies all
+  // `constraints_`.
   bool IsSatisfiedBy(absl::Span<const int64_t> tile_sizes) const;
 
   mlir::MLIRContext* mlir_context() const { return mlir_context_; }
@@ -337,9 +344,16 @@ class TilingSpace {
   // there will be only one symbolic tile.
   llvm::SmallVector<Tile, 2> tiled_roots_;
 
-  // Constraint for tile sizes. Uses 0-based variable IDs matching
-  // `DimensionInfo::id` (`0 .. num_dimensions() - 1`).
-  ConstraintExpression constraint_;
+  // Conjunction of independent tile-size constraints (CNF).
+  // CNF is more appropriate in the tiling space constraints as we add 'and X'
+  // constraints to the existing ones. DNF form used by constraint expression
+  // leads to exponential blow-up.
+  // Uses 0-based variable IDs matching `DimensionInfo::id` (`0 ..
+  // num_dimensions() - 1`). Single-clause constraints are merged into
+  // `constraints_[0]` (when present) so intervals on the same expression
+  // intersect and cheap single-clause checks run before multi-clause
+  // disjunctions.
+  llvm::SmallVector<ConstraintExpression, 4> constraints_;
 
   mlir::MLIRContext* mlir_context_;
 

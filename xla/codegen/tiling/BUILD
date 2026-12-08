@@ -23,7 +23,6 @@ cc_library(
         "//xla/hlo/analysis:interval",
         "//xla/hlo/analysis:symbolic_map",
         "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/strings",
@@ -143,12 +142,18 @@ cc_library(
     srcs = ["reshape_analysis.cc"],
     hdrs = ["reshape_analysis.h"],
     deps = [
+        ":constraint_expression",
+        ":tile",
         "//xla:shape_util",
+        "//xla/hlo/analysis:interval",
+        "//xla/hlo/analysis:symbolic_map",
+        "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
     ],
 )
 
