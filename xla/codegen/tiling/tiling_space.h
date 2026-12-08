@@ -341,7 +341,7 @@ class TilingSpace {
   // `DimensionInfo::id` (`0 .. num_dimensions() - 1`).
   ConstraintExpression constraint_;
 
-  mlir::MLIRContext* mlir_context_;
+  mlir::MLIRContext* mlir_context_ = nullptr;
 
   // Whether the tiling space is symbolic.
   bool is_symbolic_ = true;
