@@ -580,6 +580,7 @@ cc_library(
         "//xla/codegen/xtile:block_level_parameters",
         "//xla/codegen/xtile:tiling_from_block_parameters",
         "//xla/codegen/xtile/codegen:emitter_helpers",
+        "//xla/core/collectives:reduction_kind",
         "//xla/hlo/analysis:symbolic_map",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/transforms:instruction_fusion",
